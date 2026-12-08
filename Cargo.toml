@@ -1,0 +1,11 @@
+[package]
+name = "voice-recorder"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpui = "=0.4.1"
+cpal = "0.15"
+image = "0.25"
+smallvec = "1"
+hound = "3.5"
