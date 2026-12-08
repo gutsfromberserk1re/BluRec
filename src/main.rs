@@ -6,6 +6,8 @@ use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, S
 
 const BARS: usize = 47;
 const RED: Color32 = Color32::from_rgb(232, 54, 74);
+/// How milky the frosted glass is (0 = clear blur, 255 = solid).
+const GLASS: u8 = 95;
 const DARK: Color32 = Color32::from_rgb(51, 58, 77);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,6 +24,8 @@ struct Recorder {
     menu: bool,
     confirm: Option<Action>,
     error: Option<String>,
+    level: f32,        // smoothed mic loudness 0..1 (live waveform)
+    live: Vec<f32>,    // smoothed height of each live bar 0..1
 }
 
 fn white(a: u8) -> Color32 { Color32::from_white_alpha(a) }
@@ -133,7 +137,7 @@ impl eframe::App for Recorder {
         let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::unique(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
 
         // glass: thin tint over the OS blur, solid if there is no blur
-        let tint = if self.glass { Color32::from_rgba_unmultiplied(196, 210, 248, 120) } else { Color32::from_rgb(182, 197, 236) };
+        let tint = if self.glass { Color32::from_rgba_unmultiplied(238, 243, 255, GLASS) } else { Color32::from_rgb(182, 197, 236) };
         paint.rect_filled(area, 8., tint);
         paint.rect_stroke(area, 8., Stroke::new(1.5, white(150)), StrokeKind::Inside);
         let back = ui.interact(area, egui::Id::unique("back"), Sense::click_and_drag());
@@ -153,6 +157,7 @@ impl eframe::App for Recorder {
                 t.mark = None;
             }
         }
+        let (time, dt) = ctx.input(|i| (i.time as f32, i.stable_dt.min(0.05)));
         let (secs, recorded, playing, paused) = {
             let mut t = self.tape.lock().unwrap();
             let len = t.samples.len();
@@ -160,16 +165,40 @@ impl eframe::App for Recorder {
             if recorded && t.bars.is_empty() {
                 t.bars = (0..BARS).map(|i| peak(&t.samples[i * len / BARS..(i + 1) * len / BARS])).collect();
             }
-            let step = (t.rate as usize / 16).max(1);
-            let slide = if recording { (len % step) as f32 / step as f32 } else { 0. };
-            let gain = if recorded { 1. / peak(&t.bars).max(0.03) } else { 6. };
+            let gain = if recorded { 1. / peak(&t.bars).max(0.03) } else { 1. };
             let shown = t.shown_pos();
             let progress = if recorded { (shown / len as f64) as f32 } else { 0. };
+
+            // live waveform: bars stay put, they swell and wave when the mic hears something
+            if recording {
+                let win = (t.rate as usize / 20).max(1).min(len);
+                let rms = if win == 0 || t.paused { 0. } else {
+                    (t.samples[len - win..].iter().map(|v| v * v).sum::<f32>() / win as f32).sqrt()
+                };
+                let target = if rms < 0.002 { 0. } else { (rms * 9.).min(1.).powf(0.6) };
+                let k = if target > self.level { 30. } else { 6. };
+                self.level += (target - self.level) * (1. - (-dt * k).exp());
+                if self.live.len() != BARS { self.live = vec![0.; BARS]; }
+                for i in 0..BARS {
+                    let u = i as f32 / (BARS - 1) as f32;
+                    let env = 0.2 + 0.8 * (std::f32::consts::PI * u).sin().powf(0.8);
+                    let wave = 0.5 + 0.25 * (time * 7. + i as f32 * 0.55).sin() + 0.25 * (time * 4.3 - i as f32 * 0.9).sin();
+                    let want = self.level * env * (0.3 + 0.7 * wave);
+                    self.live[i] += (want - self.live[i]) * (1. - (-dt * 18.).exp());
+                }
+            } else {
+                self.level = 0.;
+                self.live.clear();
+            }
+
             for i in 0..BARS {
-                let end = (len / step + i + 1).saturating_sub(BARS);
-                let level = if recorded { t.bars[i] } else if recording && end > 0 { peak(&t.samples[(end - 1) * step..end * step]) } else { 0. };
-                let h = 14. + if level < 0.0005 { 0. } else { (level * gain).min(1.).sqrt() * 148. };
-                let x = 273. + (i as f32 - slide) * 1544. / BARS as f32;
+                let h = if recording {
+                    14. + if self.live[i] < 0.01 { 0. } else { self.live[i] * 148. }
+                } else {
+                    let level = if recorded { t.bars[i] } else { 0. };
+                    14. + if level < 0.0005 { 0. } else { (level * gain).min(1.).sqrt() * 148. }
+                };
+                let x = 273. + i as f32 * 1544. / BARS as f32;
                 let a = if h < 20. { 80 } else if recorded && i as f32 / BARS as f32 > progress { 140 } else { 240 };
                 paint.rect_filled(r(x, 420. - h / 2., 18., h), 9. * s, white(a));
             }
@@ -277,10 +306,10 @@ fn blur(_cc: &eframe::CreationContext) -> bool {
             let round: i32 = 2; // DWMWCP_ROUND, attribute 33 = corner preference
             unsafe { DwmSetWindowAttribute(h.hwnd.get() as _, 33, (&round as *const i32).cast(), 4); }
         }
-        return window_vibrancy::apply_acrylic(_cc, Some((40, 50, 80, 40))).is_ok();
+        return window_vibrancy::apply_blur(_cc, None).is_ok(); // plain frosted blur, no acrylic tint/noise
     }
     #[cfg(target_os = "macos")]
-    return window_vibrancy::apply_vibrancy(_cc, window_vibrancy::NSVisualEffectMaterial::HudWindow, None, Some(8.)).is_ok();
+    return window_vibrancy::apply_vibrancy(_cc, window_vibrancy::NSVisualEffectMaterial::Popover, None, Some(8.)).is_ok();
     #[allow(unreachable_code)]
     false
 }
