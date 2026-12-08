@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
 mod menu;
+#[cfg(windows)]
+mod win;
 use audio::{Shared, Tape};
 use std::sync::Arc;
 use wgpui::*;
@@ -62,12 +64,19 @@ struct Recorder {
     dragging: bool,
     error: Option<String>,
     menu: menu::MenuState,
+    #[cfg(windows)]
+    shaped: (i32, i32),
 }
 
 impl Recorder {
     fn toggle_record(&mut self) {
         self.error = None;
-        if self.mic.take().is_some() { return; }
+        if self.mic.take().is_some() {
+            if peak(&self.tape.lock().unwrap().samples) < 0.0005 {
+                self.error = Some("No sound from the mic. Check your input device".into());
+            }
+            return;
+        }
         self.out = None;
         match audio::record(self.tape.clone()) {
             Ok(s) => { self.mic = Some(s); self.menu.unsaved = true; }
@@ -76,7 +85,12 @@ impl Recorder {
     }
 
     fn toggle_play(&mut self) {
-        if self.mic.is_some() || self.tape.lock().unwrap().samples.is_empty() { return; }
+        if self.mic.is_some() {
+            let mut t = self.tape.lock().unwrap();
+            t.paused = !t.paused;
+            return;
+        }
+        if self.tape.lock().unwrap().samples.is_empty() { return; }
         if self.out.is_none() {
             match audio::speaker(self.tape.clone()) {
                 Ok(s) => self.out = Some(s),
@@ -92,6 +106,7 @@ impl Recorder {
         let mut t = self.tape.lock().unwrap();
         let f = ((x - 266.) / (1544.)).clamp(0., 1.);
         t.pos = f as f64 * t.samples.len() as f64;
+        t.mark = None;
     }
 }
 
@@ -99,8 +114,8 @@ impl Recorder {
 fn fit(window: &Window) -> (f32, f32, f32) {
     let v = window.viewport_size();
     let (w, h) = (f32::from(v.width), f32::from(v.height));
-    let s = (w / W).min(h / H);
-    (s, (w - W * s) / 2., (h - H * s) / 2.)
+    let s = (w / 1710.).min(h / 390.); // the panel fills the window
+    (s, (w - 1710. * s) / 2. - 182. * s, (h - 390. * s) / 2. - 165. * s)
 }
 
 fn paint(window: &mut Window, bg: Arc<RenderImage>, tape: &Shared, recording: bool) {
@@ -109,21 +124,27 @@ fn paint(window: &mut Window, bg: Arc<RenderImage>, tape: &Shared, recording: bo
     let rect = |x: f32, y: f32, w: f32, h: f32| Bounds { origin: p(x, y), size: size(px(w * s), px(h * s)) };
     let _ = window.paint_image(rect(0., 0., W, H), Corners::default(), bg, 0, false);
 
-    let t: std::sync::MutexGuard<Tape> = tape.lock().unwrap();
+    let mut t: std::sync::MutexGuard<Tape> = tape.lock().unwrap();
     let len = t.samples.len();
     let recorded = !recording && len > 0;
-    let progress = if recorded { (t.pos / len as f64) as f32 } else { 0. };
+    let progress = if recorded { (t.shown_pos() / len as f64) as f32 } else { 0. };
     let step = (t.rate as usize / 16).max(1); // one live bar per 1/16 s
+    if recorded && t.bars.is_empty() {
+        t.bars = (0..BARS).map(|i| peak(&t.samples[i * len / BARS..(i + 1) * len / BARS])).collect();
+    }
+    let gain = if recorded { 1. / peak(&t.bars).max(0.03) } else { 6. };
+    // slide the live bars between buckets so they glide instead of jumping
+    let slide = if recording { (len % step) as f32 / step as f32 } else { 0. };
     for i in 0..BARS {
         let level = if recorded {
-            peak(&t.samples[i * len / BARS..(i + 1) * len / BARS])
+            t.bars[i]
         } else if recording {
             // newest at the right, scrolling left
             let end = (len / step) as isize - (BARS - 1 - i) as isize;
             if end > 0 { peak(&t.samples[(end as usize - 1) * step..end as usize * step]) } else { 0. }
         } else { 0. };
-        let h = 14. + (level * 3.).min(1.).sqrt() * 148.;
-        let x = 266. + i as f32 * 1544. / BARS as f32 + 7.;
+        let h = 14. + if level < 0.0005 { 0. } else { (level * gain).min(1.).sqrt() } * 148.;
+        let x = 266. + (i as f32 - slide) * 1544. / BARS as f32 + 7.;
         let alpha = if h < 20. { 0.3 } else if recorded && (i as f32 / BARS as f32) > progress { 0.55 } else { 0.95 };
         window.paint_quad(fill(rect(x, 420. - h / 2., 18., h), white().opacity(alpha)).corner_radii(px(9. * s)));
     }
@@ -137,7 +158,8 @@ fn paint(window: &mut Window, bg: Arc<RenderImage>, tape: &Shared, recording: bo
     drop(t);
 
     // sparkle
-    for (r, color) in [(46., rgb(0x7592f5)), (14., rgb(0xcbd7f6))] {
+    let blue_violet = linear_gradient(90., linear_color_stop(rgb(0x5b97f7), 0.), linear_color_stop(rgb(0xa98af5), 1.));
+    for (r, color) in [(46., blue_violet), (14., Background::from(rgb(0xcbd7f6)))] {
         let (cx, cy, k) = (266., 241., r * 0.16);
         let mut b = PathBuilder::fill();
         b.move_to(p(cx, cy - r));
@@ -149,7 +171,7 @@ fn paint(window: &mut Window, bg: Arc<RenderImage>, tape: &Shared, recording: bo
     }
 
     // round glass buttons
-    for ((x, y), enabled) in [(REC, true), (PLAY, recorded)] {
+    for ((x, y), enabled) in [(REC, true), (PLAY, recording || recorded)] {
         if enabled {
             window.paint_quad(quad(rect(x - 59., y - 59., 118., 118.), px(59. * s), white().opacity(0.18), px(3. * s), white().opacity(0.8), BorderStyle::Solid));
         }
@@ -168,9 +190,11 @@ fn paint(window: &mut Window, bg: Arc<RenderImage>, tape: &Shared, recording: bo
         b.line_to(p(x, y + 40.));
         if let Ok(path) = b.build() { window.paint_path(path, dark); }
     }
-    if recorded {
+    {
         let (x, y) = PLAY;
-        if tape.lock().unwrap().playing {
+        let dark = if recording || recorded { dark } else { rgba(0x333a4d66) };
+        let pause = { let t = tape.lock().unwrap(); if recording { !t.paused } else { t.playing } };
+        if pause {
             for dx in [-18., 6.] { window.paint_quad(fill(rect(x + dx, y - 24., 12., 48.), dark).corner_radii(px(3. * s))); }
         } else {
             let mut b = PathBuilder::fill();
@@ -185,6 +209,8 @@ fn paint(window: &mut Window, bg: Arc<RenderImage>, tape: &Shared, recording: bo
 
 impl Render for Recorder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        win::shape(window, &mut self.shaped);
         let (s, ox, oy) = fit(window);
         let recording = self.mic.is_some();
         let secs = {
@@ -230,6 +256,9 @@ impl Render for Recorder {
                 } else if this.mic.is_none() && (221. ..1853.).contains(&x) && (328. ..513.).contains(&y) {
                     this.dragging = true;
                     this.seek(x);
+                } else {
+                    #[cfg(windows)]
+                    win::drag(window);
                 }
                 cx.notify();
             }))
@@ -252,14 +281,17 @@ impl Render for Recorder {
 }
 
 fn main() {
+    // Windows sleeps in ~16 ms steps by default, which makes animation stutter
+    #[cfg(windows)]
+    unsafe { windows_sys::Win32::Media::timeBeginPeriod(1); }
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(W / 2.), px(H / 2.)), cx);
-        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        let bounds = Bounds::centered(None, size(px(855.), px(195.)), cx);
+        let options = WindowOptions { titlebar: Some(TitlebarOptions { title: Some("Voice Recorder".into()), ..Default::default() }), is_resizable: false, window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| {
                 // redraw about 30 times a second while recording or playing
                 cx.spawn(async move |this, cx| loop {
-                    cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
                     let alive = this.update(cx, |r: &mut Recorder, cx| {
                         if r.mic.is_some() || r.out.is_some() { cx.notify(); }
                     });
@@ -268,6 +300,8 @@ fn main() {
                 Recorder {
                     tape: Default::default(), mic: None, out: None, bg: backdrop(),
                     focus: cx.focus_handle(), dragging: false, error: None, menu: Default::default(),
+                    #[cfg(windows)]
+                    shaped: (0, 0),
                 }
             });
             let focus = view.read(cx).focus.clone();

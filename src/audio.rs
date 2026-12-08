@@ -8,6 +8,9 @@ pub struct Tape {
     pub rate: u32,
     pub pos: f64, // playback position, in samples
     pub playing: bool,
+    pub mark: Option<(std::time::Instant, f64)>, // when the last output buffer began, and where
+    pub paused: bool,    // recording on hold
+    pub bars: Vec<f32>, // cached waveform of a finished take
 }
 pub type Shared = Arc<Mutex<Tape>>;
 
@@ -16,6 +19,7 @@ where f32: FromSample<T> {
     let ch = c.channels as usize;
     d.build_input_stream(c, move |data: &[T], _: &_| {
         let mut t = t.lock().unwrap();
+        if t.paused { return; }
         for f in data.chunks(ch) {
             let sum: f32 = f.iter().map(|&s| f32::from_sample(s)).sum();
             t.samples.push(sum / ch as f32);
@@ -27,6 +31,7 @@ fn output<T: SizedSample + FromSample<f32>>(d: &cpal::Device, c: &StreamConfig, 
     let (ch, out_rate) = (c.channels as usize, c.sample_rate.0 as f64);
     d.build_output_stream(c, move |data: &mut [T], _: &_| {
         let mut t = t.lock().unwrap();
+        t.mark = t.playing.then(|| (std::time::Instant::now(), t.pos));
         for f in data.chunks_mut(ch) {
             let mut v = 0.0;
             if t.playing {
@@ -57,6 +62,16 @@ macro_rules! by_format {
             other => return Err(format!("Unsupported sample format {other}")),
         }.map_err(|e| e.to_string())
     }};
+}
+
+impl Tape {
+    /// Position to draw: glides between audio buffers instead of stepping with them.
+    pub fn shown_pos(&self) -> f64 {
+        match self.mark {
+            Some((at, from)) if self.playing => (from + at.elapsed().as_secs_f64() * self.rate as f64).min(self.pos),
+            _ => self.pos,
+        }
+    }
 }
 
 pub fn record(tape: Shared) -> Result<Stream, String> {

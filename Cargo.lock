@@ -6209,8 +6209,10 @@ dependencies = [
  "cpal",
  "hound",
  "image",
+ "raw-window-handle",
  "smallvec",
  "wgpui",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

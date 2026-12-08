@@ -154,7 +154,7 @@ impl Recorder {
                     .child(item("Cancel", cx, |t, _| t.menu.confirm = None))));
         }
         self.menu.open.then(|| {
-            block(glass(215., 300., 270.))
+            block(glass(330., 185., 270.))
                 .child(item("Save", cx, |t, cx| t.save(None, cx)))
                 .child(item("Open", cx, |t, cx| t.request(Action::Open, cx)))
                 .child(item("Close", cx, |t, cx| t.request(Action::Quit, cx)))
