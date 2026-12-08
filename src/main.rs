@@ -7,7 +7,7 @@ use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, S
 const BARS: usize = 47;
 const RED: Color32 = Color32::from_rgb(232, 54, 74);
 /// How milky the frosted glass is (0 = clear blur, 255 = solid).
-const GLASS: u8 = 95;
+const GLASS: u8 = 0;
 const DARK: Color32 = Color32::from_rgb(51, 58, 77);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -139,7 +139,7 @@ impl eframe::App for Recorder {
         // glass: thin tint over the OS blur, solid if there is no blur
         let tint = if self.glass { Color32::from_rgba_unmultiplied(238, 243, 255, GLASS) } else { Color32::from_rgb(182, 197, 236) };
         paint.rect_filled(area, 8., tint);
-        paint.rect_stroke(area, 8., Stroke::new(1.5, white(150)), StrokeKind::Inside);
+        paint.rect_stroke(area, 8., Stroke::new(1.5, white(60)), StrokeKind::Inside);
         let back = ui.interact(area, egui::Id::unique("back"), Sense::click_and_drag());
         if back.drag_started() { ctx.send_viewport_cmd(ViewportCommand::StartDrag); }
         if back.clicked() { self.menu = false; }
