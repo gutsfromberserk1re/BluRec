@@ -16,7 +16,7 @@ const REC_RED: Color32 = Color32::from_rgb(237, 39, 50);
 const PLAYHEAD: Color32 = Color32::from_rgb(240, 90, 130);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Action { Quit, Open }
+enum Action { Quit, Open, Record }
 
 #[derive(Default)]
 struct Recorder {
@@ -116,6 +116,18 @@ impl Recorder {
             }
             return;
         }
+        // a new take would replace the unsaved one, so ask first
+        if self.needs_save() {
+            self.menu = false;
+            self.out = None;
+            self.tape.lock().unwrap().playing = false;
+            self.confirm = Some(Action::Record);
+            return;
+        }
+        self.begin_record();
+    }
+
+    fn begin_record(&mut self) {
         self.out = None;
         match audio::record(self.tape.clone()) {
             Ok(s) => { self.mic = Some(s); self.unsaved = true; self.file = None; }
@@ -159,6 +171,8 @@ impl Recorder {
         if action == Action::Quit {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if action == Action::Record {
+            self.begin_record();
         } else if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).pick_file() {
             match files::read_wav(&path) {
                 Ok(tape) => {
@@ -550,7 +564,11 @@ impl eframe::App for Recorder {
             let gc = area.min + vec2(dx + 24. + 20., dy + 62. + 20.);
             paint.circle(gc, 18., rgba(255, 196, 61, 40), Stroke::new(1.6, amber));
             paint.text(gc, Align2::CENTER_CENTER, "!", semibold(20.), amber);
-            let title = if action == Action::Quit { "Save before quitting?" } else { "Save before opening another?" };
+            let title = match action {
+                Action::Quit => "Save before quitting?",
+                Action::Open => "Save before opening another?",
+                Action::Record => "Save before recording a new one?",
+            };
             paint.text(area.min + vec2(dx + 80., dy + 62.), Align2::LEFT_TOP, title, semibold(14.), rgba(238, 240, 241, 255));
             paint.text(area.min + vec2(dx + 80., dy + 86.), Align2::LEFT_TOP, "Your recording hasn't been saved.", sans(13.), rgba(238, 240, 241, 170));
 
