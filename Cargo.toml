@@ -9,9 +9,9 @@ cpal = "0.15"
 hound = "3.5"
 rfd = "0.18"
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 window-vibrancy = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader"] }
 raw-window-handle = "0.6"
