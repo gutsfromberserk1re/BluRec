@@ -90,3 +90,7 @@ pub fn speaker(tape: Shared) -> Result<Stream, String> {
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
+
+pub fn default_input_name() -> Option<String> {
+    cpal::default_host().default_input_device().and_then(|d| d.name().ok())
+}
