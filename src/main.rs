@@ -219,8 +219,8 @@ impl eframe::App for Recorder {
         let pressed = |key: Key| ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)));
         if pressed(Key::Escape) { self.menu = false; self.confirm = None; }
         if self.confirm.is_none() {
-            if pressed(Key::Space) { self.toggle_record(); }
-            if pressed(Key::Enter) || pressed(Key::P) { self.toggle_play(); }
+            if pressed(Key::R) { self.toggle_record(); }
+            if pressed(Key::Space) { self.toggle_play(); }
             let save_combo = ctx.input(|i| i.key_pressed(Key::S) && (i.modifiers.shift || i.modifiers.command));
             if save_combo && self.mic.is_none() { self.save(); }
         }
@@ -462,12 +462,12 @@ impl eframe::App for Recorder {
             ("No microphone found".to_string(), false)
         } else {
             let n = name.unwrap_or_default();
-            let s = if recording && paused { format!("Paused  \u{00B7}  P to resume  \u{00B7}  {n}") }
-                else if recording { format!("Press Space to stop  \u{00B7}  {n}") }
+            let s = if recording && paused { format!("Paused  \u{00B7}  Space to resume  \u{00B7}  {n}") }
+                else if recording { format!("Press R to stop  \u{00B7}  {n}") }
                 else if playing { "Playing  \u{00B7}  click the waveform to seek".to_string() }
-                else if recorded && !at_start { format!("Paused  \u{00B7}  {} long  \u{00B7}  P to resume", fmt_time(total_ms)) }
-                else if recorded { format!("Space to record  \u{00B7}  P to play  \u{00B7}  {n}") }
-                else { format!("Press Space to record  \u{00B7}  {n}") };
+                else if recorded && !at_start { format!("Paused  \u{00B7}  {} long  \u{00B7}  Space to resume", fmt_time(total_ms)) }
+                else if recorded { format!("R to record  \u{00B7}  Space to play  \u{00B7}  {n}") }
+                else { format!("Press R to record  \u{00B7}  {n}") };
             (s, false)
         };
         paint.text(area.min + vec2(w - 136., cy), Align2::RIGHT_CENTER, hint, sans(12.), if warn { rgba(255, 176, 120, 235) } else { rgba(238, 241, 243, 125) });
@@ -505,8 +505,8 @@ impl eframe::App for Recorder {
                 Some(("Open WAV\u{2026}", "", true, 0)),
                 Some(("Save", "Shift+S", has_audio && !recording, 1)),
                 None,
-                Some((if recording { "Stop" } else { "Record" }, "Space", true, 2)),
-                Some((if playing_now { "Pause playback" } else { "Play" }, "P", has_audio && !recording, 3)),
+                Some((if recording { "Stop" } else { "Record" }, "R", true, 2)),
+                Some((if playing_now { "Pause playback" } else { "Play" }, "Space", has_audio && !recording, 3)),
                 Some(("Quit", "", true, 4)),
             ];
             let mh: f32 = 12. + rows.iter().map(|r| if r.is_some() { 35. } else { 11. }).sum::<f32>();
