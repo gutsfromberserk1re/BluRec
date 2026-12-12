@@ -1,683 +1,1766 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod audio;
-mod files;
-use audio::Shared;
-use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Key, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, ViewportCommand, pos2, vec2};
 
-// ---- look (ported 1:1 from Echo) -----------------------------------------
-const APP_NAME: &str = "Echo";
-const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0xA0); // acrylic tint + alpha (higher = more frosted)
-const PITCH: f32 = 5.; // waveform bar width 3 + gap 2
-const BAR_W: f32 = 3.;
-const BAR_GAP: f32 = 2.;
-const CLIP: f32 = 0.985;
-const PEAK_BINS: usize = 1200;
-const REC_RED: Color32 = Color32::from_rgb(237, 39, 50);
-const PLAYHEAD: Color32 = Color32::from_rgb(240, 90, 130);
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CursorIcon, FontFamily, FontId, Key, Painter, Pos2, Rect,
+    Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, ViewportBuilder,
+    ViewportCommand, pos2, vec2,
+};
+use image::{DynamicImage, ImageBuffer, Rgba, imageops};
+use rayon::prelude::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Action { Quit, Open, Record }
+// ---- Constants & helpers ----------------------------------------------------
+const APP_NAME: &str = "Candela";
+const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0xA0);
+const ACCENT: Color32 = Color32::from_rgb(82, 168, 255);
 
-#[derive(Default)]
-struct Recorder {
-    tape: Shared,
-    mic: Option<cpal::Stream>,
-    out: Option<cpal::Stream>,
-    glass: bool, // the OS is blurring behind us
-    unsaved: bool,
-    quitting: bool,
-    menu: bool,
-    confirm: Option<Action>,
-    error: Option<String>,
-    file: Option<String>,
-    mic_name: String,
-    level: f32,     // smoothed mic loudness 0..1
-    live: Vec<f32>, // smoothed height of each live bar 0..1
-    glow: f32,      // red wash while recording
-}
+static HAS_SEMI: AtomicBool = AtomicBool::new(false);
 
 fn white(a: u8) -> Color32 { Color32::from_white_alpha(a) }
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(r, g, b, a) }
-fn peak(s: &[f32]) -> f32 { s.iter().fold(0., |m, v| m.max(v.abs())) }
-/// Make quiet speech visible without clipping loud peaks.
-fn shape(v: f32) -> f32 { (v.max(0.).powf(0.55) * 1.15).min(1.) }
+fn soft(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let m = |c: u8| (c as u16 * a as u16 / 255) as u8;
+    Color32::from_rgba_premultiplied(m(r), m(g), m(b), a)
+}
 fn sans(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
-fn light(size: f32) -> FontId { FontId::new(size, FontFamily::Name("light".into())) }
-fn semibold(size: f32) -> FontId { FontId::new(size, FontFamily::Name("semibold".into())) }
-fn fmt_time(ms: u64) -> String {
-    let t = ms / 100;
-    format!("{:02}:{:02}.{}", t / 600, (t / 10) % 60, t % 10)
+fn semibold(size: f32) -> FontId {
+    if HAS_SEMI.load(Ordering::Relaxed) {
+        FontId::new(size, FontFamily::Name("semibold".into()))
+    } else {
+        FontId::new(size, FontFamily::Proportional)
+    }
 }
 
-/// Rounded rectangle filled with a white vertical gradient.
-fn white_panel(p: &egui::Painter, rect: Rect, rad: f32, a_top: u8, a_bot: u8) {
-    let mut pts: Vec<Pos2> = Vec::new();
-    let corners = [
-        (rect.right() - rad, rect.top() + rad, 270.),
-        (rect.right() - rad, rect.bottom() - rad, 0.),
-        (rect.left() + rad, rect.bottom() - rad, 90.),
-        (rect.left() + rad, rect.top() + rad, 180.),
-    ];
-    for (cx, cy, start) in corners {
-        for k in 0..=6 {
-            let a = (start + 90. * k as f32 / 6.).to_radians();
-            pts.push(pos2(cx + rad * a.cos(), cy + rad * a.sin()));
+fn f0(v: f32) -> String { format!("{v:+.0}") }
+fn f2(v: f32) -> String { format!("{v:+.2}") }
+fn fkelvin(v: f32) -> String { format!("{:.0}K", 5500.0 + v * 20.0) }
+
+fn lerp_a(a: u8, b: u8, t: f32) -> u8 { (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)) as u8 }
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    Color32::from_rgb(lerp_a(a.r(), b.r(), t), lerp_a(a.g(), b.g(), t), lerp_a(a.b(), b.b(), t))
+}
+/// Very short hover fade so the UI feels alive but never laggy.
+fn hv(ctx: &egui::Context, id: &str, on: bool) -> f32 {
+    ctx.animate_bool_with_time(egui::Id::new(("hv", id)), on, 0.09)
+}
+
+/// Uses Segoe UI (closest to the reference's system font) when it exists on the machine.
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut changed = false;
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts.font_data.insert("segoe".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
+            f.insert(0, "segoe".to_owned());
+        }
+        changed = true;
+        if let Ok(b2) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+            fonts.font_data.insert("segoe_sb".to_owned(), Arc::new(egui::FontData::from_owned(b2)));
+            let mut fam = vec!["segoe_sb".to_owned()];
+            if let Some(p) = fonts.families.get(&FontFamily::Proportional) {
+                fam.extend(p.clone());
+            }
+            fonts.families.insert(FontFamily::Name("semibold".into()), fam);
+            HAS_SEMI.store(true, Ordering::Relaxed);
         }
     }
-    let colour = |y: f32| {
-        let t = ((y - rect.top()) / rect.height()).clamp(0., 1.);
-        white((a_top as f32 + (a_bot as f32 - a_top as f32) * t) as u8)
-    };
+    if changed {
+        ctx.set_fonts(fonts);
+    }
+}
+
+// NOTE: the default egui font has no glyphs for arrows / triangles / stars, so every icon is drawn as shapes.
+
+fn fill_under(p: &Painter, pts: &[Pos2], base_y: f32, col: Color32) {
+    if pts.len() < 2 { return; }
     let mut m = egui::Mesh::default();
-    m.colored_vertex(rect.center(), colour(rect.center().y));
-    for q in &pts { m.colored_vertex(*q, colour(q.y)); }
-    let n = pts.len() as u32;
-    for i in 0..n { m.add_triangle(0, 1 + i, 1 + (i + 1) % n); }
+    for (i, pt) in pts.iter().enumerate() {
+        m.colored_vertex(*pt, col);
+        m.colored_vertex(pos2(pt.x, base_y), col);
+        if i > 0 {
+            let k = (i * 2) as u32;
+            m.add_triangle(k - 2, k - 1, k);
+            m.add_triangle(k - 1, k + 1, k);
+        }
+    }
     p.add(m);
 }
 
-fn record_button(p: &egui::Painter, c: Pos2, hover: bool, down: bool, morph: f32, pulse: f32, active: bool) {
-    let s = 46.;
-    let r = (s - 3.) / 2.;
-    if active {
-        let halo = rgba(237, 39, 50, (120. * (1. - pulse)) as u8);
-        p.circle_stroke(c, r + 4. * pulse, Stroke::new(1.6, halo));
-    }
-    p.circle(c, r, white(if hover { 22 } else { 10 }), Stroke::new(1.6, white(if hover { 120 } else { 80 })));
-    let d = s * 0.58 + (s * 0.30 - s * 0.58) * morph;
-    let rad = d / 2. + (4. - d / 2.) * morph;
-    let col = if down { rgba(200, 30, 40, 255) } else { rgba(237, 39, 50, if hover { 255 } else { 235 }) };
-    p.rect_filled(Rect::from_center_size(c, vec2(d, d)), rad, col);
+fn grad_v(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), top);
+    m.colored_vertex(r.right_top(), top);
+    m.colored_vertex(r.right_bottom(), bottom);
+    m.colored_vertex(r.left_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(m);
 }
 
-fn play_button(p: &egui::Painter, c: Pos2, hover: bool, enabled: bool, playing: bool) {
-    let s = 40.;
-    let k = if enabled { 1. } else { 0.38 };
-    let hover = hover && enabled;
-    p.circle(c, (s - 2.) / 2., white(if hover { 22 } else { 10 }), Stroke::new(1.4, white(((if hover { 120. } else { 80. }) * k) as u8)));
-    let ink = rgba(245, 246, 247, (235. * k) as u8);
-    if playing {
-        let (bw, bh, gap) = (s * 0.09, s * 0.30, s * 0.09);
-        p.rect_filled(Rect::from_min_size(pos2(c.x - gap / 2. - bw, c.y - bh / 2.), vec2(bw, bh)), 1.5, ink);
-        p.rect_filled(Rect::from_min_size(pos2(c.x + gap / 2., c.y - bh / 2.), vec2(bw, bh)), 1.5, ink);
-    } else {
-        let (w, h) = (s * 0.28, s * 0.32);
-        let (x0, y0) = (c.x - w / 3., c.y - h / 2.);
-        p.add(Shape::convex_polygon(vec![pos2(x0, y0), pos2(x0 + w, c.y), pos2(x0, y0 + h)], ink, Stroke::NONE));
-    }
+fn grad_bar(p: &Painter, r: Rect, c0: Color32, c1: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), c0);
+    m.colored_vertex(r.right_top(), c1);
+    m.colored_vertex(r.right_bottom(), c1);
+    m.colored_vertex(r.left_bottom(), c0);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(m);
 }
 
-impl Recorder {
-    fn toggle_record(&mut self) {
-        self.error = None;
-        if self.mic.take().is_some() {
-            if peak(&self.tape.lock().unwrap().samples) < 0.0005 {
-                self.error = Some("No sound from the mic. Check your input device".into());
-            }
-            return;
-        }
-        // a new take would replace the unsaved one, so ask first
-        if self.needs_save() {
-            self.menu = false;
-            self.out = None;
-            self.tape.lock().unwrap().playing = false;
-            self.confirm = Some(Action::Record);
-            return;
-        }
-        self.begin_record();
+/// Height-animated section body.
+fn collapse(ui: &mut egui::Ui, key: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::new(("collapse", key));
+    let t = ui.ctx().animate_bool_with_time(id, open, 0.2);
+    if t <= 0.0 {
+        return;
     }
-
-    fn begin_record(&mut self) {
-        self.out = None;
-        match audio::record(self.tape.clone()) {
-            Ok(s) => { self.mic = Some(s); self.unsaved = true; self.file = None; }
-            Err(e) => self.error = Some(e),
-        }
+    let t = t * t * (3.0 - 2.0 * t);
+    let full: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let w = ui.available_width();
+    let start = ui.cursor().min;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(start, vec2(w, 4000.0))));
+    if t < 1.0 {
+        let clip = Rect::from_min_size(start, vec2(w, full * t)).expand2(vec2(8.0, 0.0));
+        child.set_clip_rect(clip.intersect(ui.clip_rect()));
+        child.multiply_opacity(t);
     }
+    add(&mut child);
+    let h = child.min_rect().height();
+    ui.data_mut(|d| d.insert_temp(id, h));
+    ui.allocate_space(vec2(w, h * t));
+}
 
-    fn toggle_play(&mut self) {
-        let recording = self.mic.is_some();
-        self.error = None;
-        {
-            let mut t = self.tape.lock().unwrap();
-            if recording { t.paused = !t.paused; return; }
-            if t.samples.is_empty() { return; }
-        }
-        if self.out.is_none() {
-            match audio::speaker(self.tape.clone()) {
-                Ok(s) => self.out = Some(s),
-                Err(e) => { self.error = Some(e); return; }
-            }
-        }
-        let mut t = self.tape.lock().unwrap();
-        if !t.playing && t.pos >= t.samples.len() as f64 { t.pos = 0.; }
-        t.playing = !t.playing;
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+fn icon_rgba(size: u32) -> image::RgbaImage {
+    let img = image::load_from_memory(ICON_PNG).expect("bundled icon is a valid PNG");
+    img.resize_exact(size, size, imageops::FilterType::Lanczos3).to_rgba8()
+}
+
+fn curl_arrow(p: &Painter, c: Pos2, flip: bool, col: Color32) {
+    let s = if flip { -1.0 } else { 1.0 };
+    let r = 5.0_f32;
+    let mut pts = Vec::with_capacity(16);
+    for i in 0..=14 {
+        let a = -2.5 + (i as f32 / 14.0) * 3.7;
+        pts.push(pos2(c.x + s * r * a.cos(), c.y + 1.0 + r * a.sin()));
     }
-
-    fn needs_save(&self) -> bool {
-        self.unsaved && !self.tape.lock().unwrap().samples.is_empty()
-    }
-
-    fn request(&mut self, action: Action, ctx: &egui::Context) {
-        self.menu = false;
-        self.mic = None;
-        self.out = None;
-        self.tape.lock().unwrap().playing = false;
-        if self.needs_save() { self.confirm = Some(action); } else { self.run(action, ctx); }
-    }
-
-    fn run(&mut self, action: Action, ctx: &egui::Context) {
-        self.confirm = None;
-        if action == Action::Quit {
-            self.quitting = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        } else if action == Action::Record {
-            self.begin_record();
-        } else if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).pick_file() {
-            match files::read_wav(&path) {
-                Ok(tape) => {
-                    self.out = None;
-                    *self.tape.lock().unwrap() = tape;
-                    self.unsaved = false;
-                    self.error = None;
-                    self.file = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                }
-                Err(e) => self.error = Some(format!("Couldn't open: {e}")),
-            }
-        }
-    }
-
-    /// Returns true only if the file was written.
-    fn save(&mut self) -> bool {
-        self.menu = false;
-        self.mic = None;
-        let (samples, rate) = { let t = self.tape.lock().unwrap(); (t.samples.clone(), t.rate) };
-        if samples.is_empty() { return false; }
-        let Some(mut path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name("recording.wav").save_file() else { return false };
-        if path.extension().is_none() { path.set_extension("wav"); }
-        match files::write_wav(&path, &samples, rate) {
-            Ok(()) => {
-                self.unsaved = false;
-                self.error = None;
-                self.file = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                true
-            }
-            Err(e) => { self.error = Some(format!("Couldn't save: {e}")); false }
-        }
+    let tip = pts[0];
+    p.add(Shape::line(pts, Stroke::new(1.5_f32, col)));
+    let a0 = -2.5_f32;
+    let dir = vec2(s * a0.sin(), -a0.cos());
+    for th in [0.65_f32, -0.65_f32] {
+        let (sn, cs) = th.sin_cos();
+        let d = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
+        p.line_segment([tip, tip - d * 4.0], Stroke::new(1.5_f32, col));
     }
 }
 
-impl eframe::App for Recorder {
-    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.; 4] }
+fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
+    let (l, r, t, b) = (c.x - 8.0, c.x + 8.0, c.y - 5.5, c.y + 6.0);
+    let pts = vec![
+        pos2(l, b),
+        pos2(l, t),
+        pos2(l + 6.0, t),
+        pos2(l + 8.0, t + 2.4),
+        pos2(r, t + 2.4),
+        pos2(r, b),
+        pos2(l, b),
+    ];
+    p.add(Shape::line(pts, Stroke::new(1.5_f32, col)));
+}
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && (self.mic.is_some() || self.needs_save()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.request(Action::Quit, &ctx);
+fn share_icon(p: &Painter, c: Pos2, col: Color32) {
+    let st = Stroke::new(1.5_f32, col);
+    let pts = vec![
+        pos2(c.x - 5.0, c.y - 1.0),
+        pos2(c.x - 5.0, c.y + 5.5),
+        pos2(c.x + 5.0, c.y + 5.5),
+        pos2(c.x + 5.0, c.y - 1.0),
+    ];
+    p.add(Shape::line(pts, st));
+    p.line_segment([pos2(c.x, c.y + 3.0), pos2(c.x, c.y - 6.0)], st);
+    p.add(Shape::line(
+        vec![pos2(c.x - 3.0, c.y - 3.2), pos2(c.x, c.y - 6.2), pos2(c.x + 3.0, c.y - 3.2)],
+        st,
+    ));
+}
+
+/// Hue 0 sits at the top and runs clockwise.
+fn color_wheel(p: &Painter, c: Pos2, r: f32, hue: f32, amt: f32) {
+    const N: u32 = 72;
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(c, rgba(38, 38, 40, 255));
+    for i in 0..=N {
+        let h = i as f32 / N as f32 * 360.0;
+        let (sn, cs) = h.to_radians().sin_cos();
+        let (cr, cg, cb) = hsv_to_rgb(h, 0.75, 0.6);
+        m.colored_vertex(c + vec2(sn, -cs) * r, rgba((cr * 255.0) as u8, (cg * 255.0) as u8, (cb * 255.0) as u8, 255));
+        if i > 0 {
+            m.add_triangle(0, i, i + 1);
         }
-        let pressed = |key: Key| ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)));
-        if pressed(Key::Escape) { self.menu = false; self.confirm = None; }
-        if self.confirm.is_none() {
-            if pressed(Key::R) { self.toggle_record(); }
-            if pressed(Key::Space) { self.toggle_play(); }
-            let save_combo = ctx.input(|i| i.key_pressed(Key::S) && (i.modifiers.shift || i.modifiers.command));
-            if save_combo && self.mic.is_none() { self.save(); }
+    }
+    p.add(m);
+    p.circle_stroke(c, r, Stroke::new(1.0_f32, white(36)));
+    let (sn, cs) = hue.to_radians().sin_cos();
+    let dot = c + vec2(sn, -cs) * (r * amt / 100.0);
+    let (dr, dg, db) = hsv_to_rgb(hue, amt / 100.0, 1.0);
+    let fill = rgba((dr * 255.0) as u8, (dg * 255.0) as u8, (db * 255.0) as u8, 255);
+    p.circle(dot, 4.5, fill, Stroke::new(1.5_f32, Color32::WHITE));
+}
+
+// ---- Tone curve (any number of points, kept monotone) -----------------------
+const MAX_PTS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Curve {
+    n: usize,
+    pts: [(f32, f32); MAX_PTS],
+}
+
+impl Default for Curve {
+    fn default() -> Self {
+        let mut pts = [(0.0_f32, 0.0_f32); MAX_PTS];
+        pts[1] = (1.0, 1.0);
+        Self { n: 2, pts }
+    }
+}
+
+impl Curve {
+    fn is_identity(&self) -> bool {
+        self.n == 2 && self.pts[0] == (0.0, 0.0) && self.pts[1] == (1.0, 1.0)
+    }
+
+    fn insert(&mut self, x: f32, y: f32) -> usize {
+        let mut idx = 1;
+        while idx < self.n - 1 && self.pts[idx].0 < x { idx += 1; }
+        let mut k = self.n;
+        while k > idx {
+            self.pts[k] = self.pts[k - 1];
+            k -= 1;
         }
+        self.pts[idx] = (x, y);
+        self.n += 1;
+        self.move_pt(idx, x, y);
+        idx
+    }
 
-        let (time, dt) = ctx.input(|i| (i.time as f32, i.stable_dt.min(0.05)));
-        let area = ui.max_rect();
-        let (w, h) = (area.width(), area.height());
-        let rc = |x: f32, y: f32, ww: f32, hh: f32| Rect::from_min_size(area.min + vec2(x, y), vec2(ww, hh));
-        let paint = ui.painter().clone();
-        let recording = self.mic.is_some();
-        let modal = self.menu || self.confirm.is_some();
-        let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::unique(id), Sense::click());
-        let quad = |x0: f32, x1: f32, y0: f32, y1: f32, c0: Color32, c1: Color32, c2: Color32, c3: Color32| {
-            let mut m = egui::Mesh::default();
-            m.colored_vertex(pos2(x0, y0), c0);
-            m.colored_vertex(pos2(x1, y0), c1);
-            m.colored_vertex(pos2(x1, y1), c2);
-            m.colored_vertex(pos2(x0, y1), c3);
-            m.add_triangle(0, 1, 2);
-            m.add_triangle(0, 2, 3);
-            paint.add(m);
-        };
-
-        let back = ui.interact(area, egui::Id::unique("back"), Sense::click());
-        if back.clicked() { self.menu = false; }
-
-        // ---- window glass: faint dark fill over the OS acrylic, sheen, border, top highlight
-        let rad = 8.;
-        self.glow += ((if recording { 1. } else { 0. }) - self.glow) * (1. - (-dt * 8.).exp());
-        paint.rect_filled(area, rad, rgba(26, 30, 34, if self.glass { 30 } else { 232 }));
-        quad(area.left(), area.right(), area.top(), area.top() + 300f32.min(h), white(30), white(30), white(4), white(4));
-        if self.glow > 0.01 {
-            let top = rgba(237, 39, 50, 0);
-            let bot = rgba(237, 39, 50, (38. * self.glow) as u8);
-            quad(area.left(), area.right(), area.top() + h * 0.2, area.bottom(), top, top, bot, bot);
+    fn remove(&mut self, i: usize) {
+        for k in i..self.n - 1 {
+            self.pts[k] = self.pts[k + 1];
         }
-        paint.rect_stroke(area, rad, Stroke::new(1., white(55)), StrokeKind::Inside);
-        let (hx0, hx1, hy) = (area.left() + rad, area.right() - rad, area.top() + 1.5);
-        let mid_x = (hx0 + hx1) / 2.;
-        quad(hx0, mid_x, hy, hy + 1., white(0), white(46), white(46), white(0));
-        quad(mid_x, hx1, hy, hy + 1., white(46), white(0), white(0), white(46));
+        self.n -= 1;
+    }
 
-        // ---- title bar (38px)
-        let has_audio = self.tape.lock().unwrap().samples.len() > 0;
-        paint.rect_filled(rc(1., 1., w - 2., 37.), 0., white(10));
-        paint.rect_filled(rc(0., 37., w, 1.), 0., white(26));
-        let drag = ui.interact(rc(0., 0., w - 84., 38.), egui::Id::unique("drag"), Sense::click_and_drag());
-        if drag.drag_started() && !modal { ctx.send_viewport_cmd(ViewportCommand::StartDrag); }
-
-        let logo = hit(ui, "logo", rc(8., 4., 30., 30.));
-        if logo.hovered() && !self.confirm.is_some() {
-            paint.rect_filled(rc(8., 4., 30., 30.), 8., white(28));
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let dot_c = area.min + vec2(23., 19.);
-        paint.circle(dot_c, 6.5, rgba(237, 39, 50, 255), Stroke::new(0.6, white(55)));
-        if self.confirm.is_none() && logo.clicked() { self.menu = !self.menu; }
-
-        let mut title = match &self.file {
-            Some(f) => f.clone(),
-            None if has_audio => "Untitled recording".to_string(),
-            None => APP_NAME.to_string(),
-        };
-        if has_audio && self.unsaved { title.push_str("  \u{2022}"); }
-        paint.text(area.min + vec2(44., 19.), Align2::LEFT_CENTER, title, semibold(13.), rgba(247, 248, 249, 235));
-
-        let (min_r, close_r) = (rc(w - 84., 0., 42., 38.), rc(w - 42., 0., 42., 38.));
-        let (min_hit, close_hit) = (hit(ui, "min", min_r), hit(ui, "close", close_r));
-        if !modal && min_hit.hovered() { paint.rect_filled(min_r, 0., white(26)); }
-        if !modal && close_hit.hovered() { paint.rect_filled(close_r, 0., rgba(232, 17, 35, 210)); }
-        paint.text(min_r.center(), Align2::CENTER_CENTER, "\u{2014}", sans(18.), rgba(245, 246, 247, 190));
-        paint.text(close_r.center(), Align2::CENTER_CENTER, "\u{00D7}", sans(18.), if !modal && close_hit.hovered() { Color32::WHITE } else { rgba(245, 246, 247, 190) });
-        if !modal && min_hit.clicked() { ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
-        if !modal && close_hit.clicked() { self.request(Action::Quit, &ctx); }
-
-        // ---- waveform rect and scrubbing
-        let wf = rc(18., 108., w - 36., (h - 124.).max(60.));
-        let recorded = !recording && has_audio;
-        let seekable = recorded && !modal;
-        let scrub = ui.interact(wf, egui::Id::unique("well"), if seekable { Sense::click_and_drag() } else { Sense::hover() });
-        if seekable && scrub.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-        if seekable {
-            if let Some(at) = scrub.interact_pointer_pos() {
-                let (l, r) = (wf.left() + 14.5, wf.right() - 14.5);
-                let f = ((at.x - l) / (r - l).max(1.)).clamp(0., 1.);
-                let mut t = self.tape.lock().unwrap();
-                t.pos = f as f64 * t.samples.len() as f64;
-                t.mark = None;
-            }
-        }
-        let hover_x = if seekable && !scrub.dragged() { scrub.hover_pos().map(|p| p.x) } else { None };
-
-        let (ms, playing, paused, total_ms, at_start) = {
-            let mut t = self.tape.lock().unwrap();
-            let len = t.samples.len();
-            if recorded && t.bars.is_empty() {
-                let bins = len.min(PEAK_BINS);
-                t.bars = (0..bins).map(|i| peak(&t.samples[i * len / bins..(i + 1) * len / bins])).collect();
-            }
-            let shown = t.shown_pos();
-            let progress = if recorded { (shown / len as f64) as f32 } else { 0. };
-
-            let r = wf.shrink(0.5);
-            white_panel(&paint, r, 14., 22, 8);
-            paint.rect_stroke(wf, 14., Stroke::new(1., white(30)), StrokeKind::Inside);
-            let (left, right) = (r.left() + 14., r.right() - 14.);
-            let mid = r.center().y;
-            let half = r.height() * 0.38;
-            paint.rect_filled(Rect::from_min_max(pos2(left, mid - 0.5), pos2(right, mid + 0.5)), 0., white(14));
-            let n = (((right - left) / PITCH).floor() as usize).max(1);
-
-            // live waveform: bars stay put and swell/wave when the mic hears something
-            if recording {
-                let win = (t.rate as usize / 20).max(1).min(len);
-                let rms = if win == 0 || t.paused { 0. } else {
-                    (t.samples[len - win..].iter().map(|v| v * v).sum::<f32>() / win as f32).sqrt()
-                };
-                let target = if rms < 0.002 { 0. } else { (rms * 9.).min(1.).powf(0.6) };
-                let k = if target > self.level { 30. } else { 6. };
-                self.level += (target - self.level) * (1. - (-dt * k).exp());
-                if self.live.len() != n { self.live = vec![0.; n]; }
-                for i in 0..n {
-                    let u = i as f32 / (n - 1).max(1) as f32;
-                    let env = 0.2 + 0.8 * (std::f32::consts::PI * u).sin().powf(0.8);
-                    let wave = 0.5 + 0.25 * (time * 7. + i as f32 * 0.55).sin() + 0.25 * (time * 4.3 - i as f32 * 0.9).sin();
-                    let want = self.level * env * (0.3 + 0.7 * wave);
-                    self.live[i] += (want - self.live[i]) * (1. - (-dt * 18.).exp());
-                }
-            } else {
-                self.level = 0.;
-                self.live.clear();
-            }
-
-            // one bar: capsule with a vertical alpha gradient (edge -> centre -> edge)
-            let bar = |x: f32, v: f32, kind: u8, opacity: f32| {
-                let (rgb, edge, cen) = match kind {
-                    1 => ((240u8, 243u8, 245u8), 60., 140.),
-                    2 => ((255, 118, 150), 150., 240.),
-                    _ => ((240, 243, 245), 130., 232.),
-                };
-                let hh = (half * v).max(2.);
-                let col = |d: f32| {
-                    let t = (d / half).clamp(0., 1.);
-                    rgba(rgb.0, rgb.1, rgb.2, ((cen + (edge - cen) * t) * opacity) as u8)
-                };
-                let (y0, y1) = (mid - hh + BAR_W / 2., mid + hh - BAR_W / 2.);
-                let mut m = egui::Mesh::default();
-                for (y, c) in [(y0, col(hh)), (mid, col(0.)), (y1, col(hh))] {
-                    m.colored_vertex(pos2(x, y), c);
-                    m.colored_vertex(pos2(x + BAR_W, y), c);
-                }
-                m.add_triangle(0, 1, 2);
-                m.add_triangle(1, 2, 3);
-                m.add_triangle(2, 3, 4);
-                m.add_triangle(3, 4, 5);
-                paint.add(m);
-                paint.circle_filled(pos2(x + BAR_W / 2., y0), BAR_W / 2., col(hh));
-                paint.circle_filled(pos2(x + BAR_W / 2., y1), BAR_W / 2., col(hh));
-            };
-
-            let mut head = None;
-            if recording {
-                for i in 0..n {
-                    let x = left + i as f32 * PITCH + 2.;
-                    let v = self.live.get(i).copied().unwrap_or(0.);
-                    let fade = ((x - left) / 40.).min((right - x) / 40.).clamp(0., 1.);
-                    bar(x, v, 0, fade * if v > 0.02 { 1. } else { 0.45 });
-                }
-            } else if recorded {
-                let h_x = left + (right - left) * progress;
-                head = Some(h_x);
-                let src = &t.bars;
-                let count = src.len();
-                for i in 0..n {
-                    let a = i * count / n;
-                    let b = ((i + 1) * count / n).max(a + 1).min(count);
-                    let raw = src[a..b].iter().fold(0f32, |m, v| m.max(*v));
-                    let v = shape(raw);
-                    let x = left + i as f32 * PITCH + 2.;
-                    let played = x + BAR_W / 2. <= h_x;
-                    let kind = if raw >= CLIP { 2 } else if played { 0 } else { 1 };
-                    bar(x, v, kind, if v > 0.02 { 1. } else { 0.5 });
-                }
-            } else {
-                // nothing recorded yet: dotted baseline in front of the playhead
-                let h_x = left + (right - left) * 0.62;
-                head = Some(h_x);
-                let mut x = h_x + PITCH;
-                while x < right {
-                    paint.rect_filled(Rect::from_min_size(pos2(x, mid - 1.), vec2(BAR_W, 2.)), 0., rgba(238, 241, 243, 70));
-                    x += PITCH;
-                }
-                let n_vis = ((h_x - left) / PITCH) as i32 + 2;
-                for k in 0..n_vis {
-                    let x = h_x - (k + 1) as f32 * PITCH + BAR_GAP;
-                    let fade = ((x - left) / 70.).clamp(0., 1.);
-                    if fade > 0. && x >= left { bar(x, 0., 0, fade * 0.45); }
-                }
-            }
-
-            if let Some(hx) = hover_x {
-                let hx = hx.clamp(left, right);
-                paint.line_segment([pos2(hx, r.top() + 10.), pos2(hx, r.bottom() - 10.)], Stroke::new(1., white(52)));
-            }
-            if let Some(hd) = head {
-                paint.rect_filled(Rect::from_min_size(pos2(hd - 3., r.top() + 5.), vec2(6., r.height() - 10.)), 3., rgba(240, 90, 130, 40));
-                paint.rect_filled(Rect::from_min_size(pos2(hd - 1., r.top() + 7.), vec2(2., r.height() - 14.)), 1., PLAYHEAD);
-                paint.circle_filled(pos2(hd, r.top() + 7.), 3.5, PLAYHEAD);
-            }
-
-            let rate = t.rate.max(1) as f64;
-            let at = if recording || (!t.playing && t.pos == 0.) { len as f64 } else { shown };
-            ((at / rate * 1000.) as u64, t.playing, t.paused, (len as f64 / rate * 1000.) as u64, t.pos == 0.)
-        };
-
-        // grip (three faint dots) + resize
-        for i in 0..3 {
-            for j in 0..(3 - i) {
-                paint.circle_filled(area.min + vec2(w - 6. - j as f32 * 4., h - 6. - i as f32 * 4.), 1., white(70));
-            }
-        }
-        let grip = ui.interact(rc(w - 18., h - 18., 18., 18.), egui::Id::unique("grip"), Sense::click_and_drag());
-        if grip.hovered() { ctx.set_cursor_icon(CursorIcon::ResizeNwSe); }
-        if grip.drag_started() && !modal { ctx.send_viewport_cmd(ViewportCommand::BeginResize(egui::viewport::ResizeDirection::SouthEast)); }
-
-        // ---- top row: timer, rec dot, hint, play, record (centre line y = 73)
-        let cy = 73.;
-        let timer = paint.text(area.min + vec2(18., cy), Align2::LEFT_CENTER, fmt_time(ms), light(26.), rgba(246, 247, 248, 240));
-        if recording && (ms / 500) % 2 == 0 {
-            let c = pos2(timer.right() + 12. + 6., area.min.y + cy);
-            paint.circle_filled(c, 5.5, rgba(237, 39, 50, 60));
-            paint.circle_filled(c, 3.5, REC_RED);
-        }
-
-        let name = if self.mic_name.is_empty() { None } else { Some(self.mic_name.clone()) };
-        let (hint, warn) = if let Some(e) = &self.error {
-            (e.clone(), true)
-        } else if name.is_none() {
-            ("No microphone found".to_string(), false)
+    /// Moves a point while keeping x ordered and y non-decreasing (a proper tone curve).
+    fn move_pt(&mut self, i: usize, x: f32, y: f32) {
+        if i >= self.n { return; }
+        let nx = if i == 0 {
+            0.0
+        } else if i == self.n - 1 {
+            1.0
         } else {
-            let n = name.unwrap_or_default();
-            let s = if recording && paused { format!("Paused  \u{00B7}  Space to resume  \u{00B7}  {n}") }
-                else if recording { format!("Press R to stop  \u{00B7}  {n}") }
-                else if playing { "Playing  \u{00B7}  click the waveform to seek".to_string() }
-                else if recorded && !at_start { format!("Paused  \u{00B7}  {} long  \u{00B7}  Space to resume", fmt_time(total_ms)) }
-                else if recorded { format!("R to record  \u{00B7}  Space to play  \u{00B7}  {n}") }
-                else { format!("Press R to record  \u{00B7}  {n}") };
-            (s, false)
+            x.clamp(self.pts[i - 1].0 + 0.03, self.pts[i + 1].0 - 0.03)
         };
-        paint.text(area.min + vec2(w - 136., cy), Align2::RIGHT_CENTER, hint, sans(12.), if warn { rgba(255, 176, 120, 235) } else { rgba(238, 241, 243, 125) });
-
-        let live = recording || recorded;
-        let pc = area.min + vec2(w - 104., cy);
-        let play_hit = hit(ui, "play", Rect::from_center_size(pc, vec2(40., 40.)));
-        let play_hover = !modal && live && play_hit.hovered();
-        if play_hover { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-        play_button(&paint, pc, play_hover, live, (recording && !paused) || playing);
-        if !modal && live && play_hit.clicked() { self.toggle_play(); }
-
-        let rcn = area.min + vec2(w - 45., cy);
-        let rec_hit = hit(ui, "rec", Rect::from_center_size(rcn, vec2(54., 54.)));
-        let rec_hover = !modal && rec_hit.hovered();
-        if rec_hover { ctx.set_cursor_icon(CursorIcon::PointingHand); }
-        let t01 = ctx.animate_bool_with_time(egui::Id::new("morph"), recording, 0.19);
-        let morph = 1. - (1. - t01).powi(3);
-        let pulse = (time % 1.4) / 1.4;
-        record_button(&paint, rcn, rec_hover, rec_hover && rec_hit.is_pointer_button_down_on(), morph, pulse, recording);
-        if !modal && rec_hit.clicked() { self.toggle_record(); }
-
-        // ---- glass menu (Echo's dark popup)
-        let item_btn = |ui: &mut egui::Ui, id: &str, rect: Rect, enabled: bool| -> bool {
-            if !enabled { return false; }
-            let res = ui.interact(rect, egui::Id::unique(id), Sense::click());
-            if res.hovered() { paint.rect_filled(rect, 6., white(34)); }
-            res.clicked()
-        };
-        if self.confirm.is_none() && self.menu {
-            let playing_now = playing;
-            let (mx, my, mw) = (9., 38., 209.);
-            // rows: (label, shortcut, enabled, action id) ; None = separator
-            let rows: [Option<(&str, &str, bool, u8)>; 6] = [
-                Some(("Open WAV\u{2026}", "", true, 0)),
-                Some(("Save", "Shift+S", has_audio && !recording, 1)),
-                None,
-                Some((if recording { "Stop" } else { "Record" }, "R", true, 2)),
-                Some((if playing_now { "Pause playback" } else { "Play" }, "Space", has_audio && !recording, 3)),
-                Some(("Quit", "", true, 4)),
-            ];
-            let mh: f32 = 12. + rows.iter().map(|r| if r.is_some() { 35. } else { 11. }).sum::<f32>();
-            let sheet = rc(mx, my, mw, mh);
-            paint.rect_filled(sheet, 10., rgba(34, 38, 42, 245));
-            paint.rect_stroke(sheet, 10., Stroke::new(1., white(55)), StrokeKind::Inside);
-            let mut y = my + 6.;
-            let mut chosen = None;
-            for row in rows {
-                match row {
-                    Some((label, key, enabled, id)) => {
-                        let r = rc(mx + 6., y + 1., mw - 12., 33.);
-                        if item_btn(ui, label, r, enabled) { chosen = Some(id); }
-                        let ink = if enabled { rgba(242, 244, 245, 255) } else { rgba(242, 244, 245, 110) };
-                        paint.text(pos2(r.left() + 14., r.center().y), Align2::LEFT_CENTER, label, sans(13.), ink);
-                        if !key.is_empty() { paint.text(pos2(sheet.left() + 121., r.center().y), Align2::LEFT_CENTER, key, sans(13.), ink); }
-                        y += 35.;
-                    }
-                    None => {
-                        paint.rect_filled(rc(mx + 14., y + 5., mw - 28., 1.), 0., white(30));
-                        y += 11.;
-                    }
-                }
-            }
-            match chosen {
-                Some(0) => self.request(Action::Open, &ctx),
-                Some(1) => { self.save(); }
-                Some(2) => { self.menu = false; self.toggle_record(); }
-                Some(3) => { self.menu = false; self.toggle_play(); }
-                Some(4) => self.request(Action::Quit, &ctx),
-                _ => {}
-            }
-        }
-
-        // ---- "save first?" dialog (Echo's glass dialog)
-        if let Some(action) = self.confirm {
-            paint.rect_filled(area, rad, rgba(0, 0, 0, 80));
-            let (dw, dh) = (430., 174.);
-            let (dx, dy) = (((w - dw) / 2.).max(0.), ((h - dh) / 2.).max(0.));
-            let sheet = rc(dx, dy, dw, dh);
-            paint.rect_filled(sheet, rad, rgba(26, 30, 34, 245));
-            paint.rect_filled(rc(dx + 1., dy + 1., dw - 2., 39.), egui::epaint::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, white(10));
-            paint.rect_filled(rc(dx + 1., dy + 39., dw - 2., 1.), 0., white(26));
-            paint.rect_stroke(sheet, rad, Stroke::new(1., white(55)), StrokeKind::Inside);
-            paint.circle(area.min + vec2(dx + 20., dy + 20.), 5.75, rgba(237, 39, 50, 255), Stroke::new(0.5, white(55)));
-            paint.text(area.min + vec2(dx + 36., dy + 20.), Align2::LEFT_CENTER, APP_NAME, semibold(13.), rgba(238, 240, 241, 255));
-
-            let cr = rc(dx + dw - 44., dy, 44., 40.);
-            let ch = hit(ui, "dlg-x", cr);
-            if ch.hovered() { paint.rect_filled(cr, 0., rgba(232, 17, 35, 210)); }
-            paint.text(cr.center(), Align2::CENTER_CENTER, "\u{00D7}", sans(18.), if ch.hovered() { Color32::WHITE } else { rgba(245, 246, 247, 190) });
-            if ch.clicked() { self.confirm = None; }
-
-            let amber = rgba(255, 196, 61, 255);
-            let gc = area.min + vec2(dx + 24. + 20., dy + 62. + 20.);
-            paint.circle(gc, 18., rgba(255, 196, 61, 40), Stroke::new(1.6, amber));
-            paint.text(gc, Align2::CENTER_CENTER, "!", semibold(20.), amber);
-            let title = match action {
-                Action::Quit => "Save before quitting?",
-                Action::Open => "Save before opening another?",
-                Action::Record => "Save before recording a new one?",
-            };
-            paint.text(area.min + vec2(dx + 80., dy + 62.), Align2::LEFT_TOP, title, semibold(14.), rgba(238, 240, 241, 255));
-            paint.text(area.min + vec2(dx + 80., dy + 86.), Align2::LEFT_TOP, "Your recording hasn't been saved.", sans(13.), rgba(238, 240, 241, 170));
-
-            let dlg_btn = |ui: &mut egui::Ui, label: &str, rect: Rect, primary: bool| -> bool {
-                let res = ui.interact(rect, egui::Id::unique(label), Sense::click());
-                let down = res.is_pointer_button_down_on();
-                let (fill, border) = if primary {
-                    (if down { rgba(200, 30, 40, 235) } else if res.hovered() { rgba(247, 59, 70, 235) } else { rgba(237, 39, 50, 215) }, white(50))
-                } else {
-                    (white(if down { 56 } else if res.hovered() { 38 } else { 20 }), white(34))
-                };
-                if res.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                paint.rect_filled(rect, 8., fill);
-                paint.rect_stroke(rect, 8., Stroke::new(1., border), StrokeKind::Inside);
-                paint.text(rect.center(), Align2::CENTER_CENTER, label, sans(13.), rgba(244, 245, 246, 255));
-                res.clicked()
-            };
-            let by = dy + 122.;
-            let bx = dx + dw - 24. - (76. + 98. + 76. + 16.);
-            if dlg_btn(ui, "Save", rc(bx, by, 76., 32.), true) && self.save() { self.run(action, &ctx); }
-            if dlg_btn(ui, "Don't save", rc(bx + 84., by, 98., 32.), false) { self.run(action, &ctx); }
-            if dlg_btn(ui, "Cancel", rc(bx + 190., by, 76., 32.), false) { self.confirm = None; }
-        }
-
-        if recording || playing || self.glow > 0.01 { ctx.request_repaint(); }
+        let lo = if i > 0 { self.pts[i - 1].1 } else { 0.0 };
+        let hi = if i + 1 < self.n { self.pts[i + 1].1 } else { 1.0 };
+        let ny = y.clamp(lo.min(hi), hi.max(lo));
+        self.pts[i] = (nx, ny);
     }
 }
 
-/// Echo's acrylic (ACCENT_ENABLE_ACRYLICBLURBEHIND via SetWindowCompositionAttribute).
+fn curve_eval(c: &Curve, x: f32) -> f32 {
+    let n = c.n;
+    let x = x.clamp(0.0, 1.0);
+    if n < 2 { return x; }
+    let mut d = [0.0_f32; MAX_PTS];
+    for i in 0..n - 1 {
+        let dx = (c.pts[i + 1].0 - c.pts[i].0).max(1e-4);
+        d[i] = (c.pts[i + 1].1 - c.pts[i].1) / dx;
+    }
+    let mut m = [0.0_f32; MAX_PTS];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for i in 1..n - 1 {
+        m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) * 0.5 };
+    }
+    for i in 0..n - 1 {
+        if d[i].abs() < 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / d[i];
+            let b = m[i + 1] / d[i];
+            let s = a * a + b * b;
+            if s > 9.0 {
+                let t = 3.0 / s.sqrt();
+                m[i] = t * a * d[i];
+                m[i + 1] = t * b * d[i];
+            }
+        }
+    }
+    let mut i = 0;
+    while i < n - 2 && x > c.pts[i + 1].0 { i += 1; }
+    let (x0, y0) = c.pts[i];
+    let (x1, y1) = c.pts[i + 1];
+    let h = (x1 - x0).max(1e-4);
+    let t = ((x - x0) / h).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+        + (t3 - 2.0 * t2 + t) * h * m[i]
+        + (-2.0 * t3 + 3.0 * t2) * y1
+        + (t3 - t2) * h * m[i + 1]
+}
+
+fn lut_sample(lut: &[f32], v: f32) -> f32 {
+    let t = v.clamp(0.0, 1.0) * 255.0;
+    let i = t as usize;
+    let f = t - i as f32;
+    let a = lut[i.min(255)];
+    let b = lut[(i + 1).min(255)];
+    a + (b - a) * f
+}
+
+// ---- HSL ---------------------------------------------------------------------
+const HSL_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 220.0, 270.0, 320.0];
+const HSL_HALF: [f32; 8] = [35.0, 30.0, 45.0, 65.0, 55.0, 50.0, 55.0, 45.0];
+const HSL_COLORS: [Color32; 8] = [
+    Color32::from_rgb(235, 64, 52),
+    Color32::from_rgb(242, 130, 48),
+    Color32::from_rgb(245, 204, 52),
+    Color32::from_rgb(76, 204, 102),
+    Color32::from_rgb(56, 198, 224),
+    Color32::from_rgb(68, 128, 245),
+    Color32::from_rgb(156, 88, 242),
+    Color32::from_rgb(235, 76, 168),
+];
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d < 1e-6 {
+        0.0
+    } else if mx == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if mx < 1e-6 { 0.0 } else { d / mx };
+    (h, s, mx)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let c = v * s;
+    let hp = h.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    (r1 + m, g1 + m, b1 + m)
+}
+
+// ---- Color Grade --------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq)]
+struct Grade {
+    exposure: f32,
+    contrast: f32,
+    highlights: f32,
+    shadows: f32,
+    whites: f32,
+    blacks: f32,
+    temp: f32,
+    tint: f32,
+    vibrance: f32,
+    saturation: f32,
+    curve: Curve,
+    hsl: [[f32; 3]; 8], // per color band: hue, saturation, luminance (-100..100)
+    texture: f32,
+    clarity: f32,
+    dehaze: f32,
+    vignette: f32,
+    wheels: [[f32; 2]; 3], // shadows, midtones, highlights: hue degrees, strength 0..100
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            vibrance: 0.0,
+            saturation: 0.0,
+            curve: Curve::default(),
+            hsl: [[0.0; 3]; 8],
+            texture: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
+            vignette: 0.0,
+            wheels: [[0.0; 2]; 3],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CropRect {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl Default for CropRect {
+    fn default() -> Self {
+        Self { min_x: 0.0, min_y: 0.0, max_x: 1.0, max_y: 1.0 }
+    }
+}
+
+struct FilmItem {
+    path: PathBuf,
+    name: String,
+    thumb: TextureHandle,
+    born: f64,
+    grade: Grade,
+    crop: CropRect,
+}
+
+// ---- Image Grading -------------------------------------------------------------
+fn apply_grade(src: &ImageBuffer<Rgba<u8>, Vec<u8>>, g: &Grade) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let (w, h) = src.dimensions();
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let src_raw = src.as_raw();
+
+    let exp_mult = g.exposure.exp2();
+    let contrast_mult = 1.0 + (g.contrast / 100.0) * 0.65;
+    let hi_amt = g.highlights / 100.0;
+    let sh_amt = g.shadows / 100.0;
+    let wh_amt = g.whites / 100.0;
+    let bl_amt = g.blacks / 100.0;
+    let temp_amt = g.temp / 100.0;
+    let tint_amt = g.tint / 100.0;
+    let vib_amt = g.vibrance / 100.0;
+    let dehaze_amt = g.dehaze / 100.0;
+    let sat_mult = (1.0 + g.saturation / 100.0 + dehaze_amt * 0.15).max(0.0);
+    let clarity_amt = (g.clarity + g.texture * 0.5) / 100.0;
+    let vig_amt = g.vignette / 100.0;
+
+    let curve_on = !g.curve.is_identity();
+    let lut: Vec<f32> = if curve_on {
+        (0..256).map(|i| curve_eval(&g.curve, i as f32 / 255.0)).collect()
+    } else {
+        Vec::new()
+    };
+    let hsl_on = g.hsl.iter().any(|b| b.iter().any(|v| v.abs() > 0.01));
+
+    let wheel: [[f32; 3]; 3] = g.wheels.map(|[hue, amt]| {
+        let (r, gr, b) = hsv_to_rgb(hue, 1.0, 1.0);
+        let l = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+        let k = amt / 100.0 * 0.3;
+        [(r - l) * k, (gr - l) * k, (b - l) * k]
+    });
+
+    out.par_chunks_mut((w * 4) as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let v = y as f32 / h.max(1) as f32;
+            let row_offset = y * (w as usize) * 4;
+
+            for x in 0..w as usize {
+                let u = x as f32 / w.max(1) as f32;
+                let idx = row_offset + x * 4;
+
+                let mut r = src_raw[idx] as f32 / 255.0;
+                let mut gr = src_raw[idx + 1] as f32 / 255.0;
+                let mut b = src_raw[idx + 2] as f32 / 255.0;
+                let a = src_raw[idx + 3];
+
+                r = r * exp_mult * (1.0 + temp_amt * 0.16 + tint_amt * 0.08);
+                gr = gr * exp_mult * (1.0 - tint_amt * 0.12);
+                b = b * exp_mult * (1.0 - temp_amt * 0.16 + tint_amt * 0.08);
+
+                let lum = (0.2126 * r + 0.7152 * gr + 0.0722 * b).clamp(0.0, 1.0);
+                let sh_w = (1.0 - lum).powi(2);
+                let hi_w = lum.powi(2);
+                let wh_w = lum.powi(4);
+                let bl_w = (1.0 - lum).powi(4);
+
+                let tonal_delta = sh_amt * sh_w * 0.45
+                    + hi_amt * hi_w * 0.40
+                    + wh_amt * wh_w * 0.30
+                    + bl_amt * bl_w * 0.30;
+
+                r += tonal_delta;
+                gr += tonal_delta;
+                b += tonal_delta;
+
+                let mid_punch = (lum - 0.5) * clarity_amt * 0.25;
+                r = (r - 0.5) * contrast_mult + 0.5 + mid_punch;
+                gr = (gr - 0.5) * contrast_mult + 0.5 + mid_punch;
+                b = (b - 0.5) * contrast_mult + 0.5 + mid_punch;
+
+                if dehaze_amt.abs() > 0.001 {
+                    let f = 1.0 + dehaze_amt * 0.22;
+                    let k = dehaze_amt * 0.05;
+                    r = (r - k - 0.5) * f + 0.5;
+                    gr = (gr - k - 0.5) * f + 0.5;
+                    b = (b - k - 0.5) * f + 0.5;
+                }
+
+                if curve_on {
+                    r = lut_sample(&lut, r);
+                    gr = lut_sample(&lut, gr);
+                    b = lut_sample(&lut, b);
+                }
+
+                let luma = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+                let sat_level = (r.max(gr).max(b) - r.min(gr).min(b)).clamp(0.0, 1.0);
+                let eff_sat = (sat_mult + (1.0 - sat_level) * vib_amt).max(0.0);
+                r = luma + (r - luma) * eff_sat;
+                gr = luma + (gr - luma) * eff_sat;
+                b = luma + (b - luma) * eff_sat;
+
+                if hsl_on {
+                    let (hh, ss, vv) = rgb_to_hsv(r.clamp(0.0, 1.0), gr.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+                    if ss > 0.02 {
+                        let mut dh = 0.0;
+                        let mut ds = 0.0;
+                        let mut dl = 0.0;
+                        for i in 0..8 {
+                            let mut d = (hh - HSL_CENTERS[i]).abs();
+                            if d > 180.0 { d = 360.0 - d; }
+                            let t = 1.0 - d / HSL_HALF[i];
+                            if t > 0.0 {
+                                let wgt = t * t * (3.0 - 2.0 * t);
+                                dh += wgt * g.hsl[i][0];
+                                ds += wgt * g.hsl[i][1];
+                                dl += wgt * g.hsl[i][2];
+                            }
+                        }
+                        let sw = (ss * 2.5).clamp(0.0, 1.0);
+                        let nh = hh + dh / 100.0 * 30.0 * sw;
+                        let ns = (ss * (1.0 + ds / 100.0 * sw)).clamp(0.0, 1.0);
+                        let nv = (vv + dl / 100.0 * 0.25 * sw).clamp(0.0, 1.0);
+                        let (nr, ng, nb) = hsv_to_rgb(nh, ns, nv);
+                        r = nr;
+                        gr = ng;
+                        b = nb;
+                    }
+                }
+
+                let l = (0.2126 * r + 0.7152 * gr + 0.0722 * b).clamp(0.0, 1.0);
+                let wts = [(1.0 - l) * (1.0 - l), 4.0 * l * (1.0 - l), l * l];
+                for (tint, wt) in wheel.iter().zip(wts) {
+                    r += tint[0] * wt;
+                    gr += tint[1] * wt;
+                    b += tint[2] * wt;
+                }
+
+                if vig_amt.abs() > 0.001 {
+                    let dx = u - 0.5;
+                    let dy = v - 0.5;
+                    let d2 = (dx * dx + dy * dy) * 2.0;
+                    let factor = 1.0 + vig_amt * d2 * 0.65;
+                    r *= factor;
+                    gr *= factor;
+                    b *= factor;
+                }
+
+                let dst = x * 4;
+                row[dst] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+                row[dst + 1] = (gr.clamp(0.0, 1.0) * 255.0) as u8;
+                row[dst + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+                row[dst + 3] = a;
+            }
+        });
+
+    ImageBuffer::from_raw(w, h, out).unwrap()
+}
+
+fn compute_histogram(buf: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> ([u32; 64], [u32; 64], [u32; 64]) {
+    let mut r_bins = [0u32; 64];
+    let mut g_bins = [0u32; 64];
+    let mut b_bins = [0u32; 64];
+    for px in buf.pixels().step_by(2) {
+        r_bins[(px[0] as usize * 63) / 255] += 1;
+        g_bins[(px[1] as usize * 63) / 255] += 1;
+        b_bins[(px[2] as usize * 63) / 255] += 1;
+    }
+    (r_bins, g_bins, b_bins)
+}
+
+// ---- Background Worker & App State -----------------------------------------
+enum WorkerMsg {
+    Load(DynamicImage),
+    Grade(Grade),
+}
+
+struct EditorApp {
+    glass: bool,
+    logo: Option<TextureHandle>,
+    filmstrip: Vec<FilmItem>,
+    active_idx: Option<usize>,
+    full_res: Option<ImageBuffer<Rgba<u8>, Vec<u8>>>,
+    orig_tex: Option<TextureHandle>,
+    edit_tex: Option<TextureHandle>,
+    hist: ([u32; 64], [u32; 64], [u32; 64]),
+
+    hist_shown: [[f32; 64]; 3], // eases toward `hist`
+
+    grade: Grade,
+    last_sent: Grade,
+    crop: CropRect,
+    crop_mode: bool,
+    before_mode: bool,
+    zoom: f32,
+    view_pct: f32,
+    history: Vec<(Grade, CropRect)>,
+    redo_stack: Vec<(Grade, CropRect)>,
+
+    open_light: bool,
+    open_color: bool,
+    open_curve: bool,
+    open_wheels: bool,
+    open_detail: bool,
+    selected_hsl: usize,
+    curve_sel: usize,
+    status: String,
+
+    strip_scroll: f32,
+    strip_suppressed: bool,
+
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<ImageBuffer<Rgba<u8>, Vec<u8>>>,
+}
+
+impl EditorApp {
+    fn new(glass: bool) -> Self {
+        let (tx_job, rx_job) = mpsc::channel::<WorkerMsg>();
+        let (tx_done, rx_done) = mpsc::channel::<ImageBuffer<Rgba<u8>, Vec<u8>>>();
+
+        thread::spawn(move || {
+            let mut cached: Option<ImageBuffer<Rgba<u8>, Vec<u8>>> = None;
+            while let Ok(mut msg) = rx_job.recv() {
+                while let Ok(newer) = rx_job.try_recv() {
+                    msg = newer;
+                }
+                match msg {
+                    WorkerMsg::Load(img) => cached = Some(img.thumbnail(1400, 1400).to_rgba8()),
+                    WorkerMsg::Grade(g) => {
+                        if let Some(ref src) = cached {
+                            let _ = tx_done.send(apply_grade(src, &g));
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            glass,
+            logo: None,
+            filmstrip: Vec::new(),
+            active_idx: None,
+            full_res: None,
+            orig_tex: None,
+            edit_tex: None,
+            hist: ([0; 64], [0; 64], [0; 64]),
+            hist_shown: [[0.0; 64]; 3],
+            grade: Grade::default(),
+            last_sent: Grade::default(),
+            crop: CropRect::default(),
+            crop_mode: false,
+            before_mode: false,
+            zoom: 1.0,
+            view_pct: 100.0,
+            history: Vec::new(),
+            redo_stack: Vec::new(),
+            open_light: true,
+            open_color: true,
+            open_curve: true,
+            open_wheels: true,
+            open_detail: true,
+            selected_hsl: 0,
+            curve_sel: usize::MAX,
+            status: String::new(),
+            strip_scroll: 0.0,
+            strip_suppressed: false,
+            tx: tx_job,
+            rx: rx_done,
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some((g, c)) = self.history.pop() {
+            self.redo_stack.push((self.grade, self.crop));
+            self.grade = g;
+            self.crop = c;
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some((g, c)) = self.redo_stack.pop() {
+            self.history.push((self.grade, self.crop));
+            self.grade = g;
+            self.crop = c;
+        }
+    }
+
+    fn pick_and_load(&mut self, ctx: &egui::Context) {
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .pick_files()
+        {
+            self.load_images(paths, ctx);
+        }
+    }
+
+    fn load_images(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let before = self.filmstrip.len();
+        for path in paths {
+            if let Ok(dyn_img) = image::open(&path) {
+                let thumb_rgba = dyn_img.thumbnail(200, 140).to_rgba8();
+                let (tw, th) = thumb_rgba.dimensions();
+                let t_img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], thumb_rgba.as_raw());
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Photo".into());
+                let handle = ctx.load_texture(format!("film_{}", self.filmstrip.len()), t_img, TextureOptions::LINEAR);
+                self.filmstrip.push(FilmItem {
+                    path,
+                    name,
+                    thumb: handle,
+                    born: ctx.input(|i| i.time),
+                    grade: Grade::default(),
+                    crop: CropRect::default(),
+                });
+            }
+        }
+        if self.filmstrip.len() > before {
+            let last = self.filmstrip.len() - 1;
+            self.select_film(last, ctx);
+            // slide the strip away after importing; hover the bottom edge to bring it back
+            self.strip_suppressed = true;
+            self.strip_scroll = f32::MAX;
+        }
+    }
+
+    fn select_film(&mut self, idx: usize, ctx: &egui::Context) {
+        if let Some(item) = self.filmstrip.get(idx) {
+            self.active_idx = Some(idx);
+            self.grade = item.grade;
+            self.crop = item.crop;
+            self.crop_mode = false;
+            self.before_mode = false;
+            self.curve_sel = usize::MAX;
+            self.history.clear();
+            self.redo_stack.clear();
+
+            if let Ok(dyn_img) = image::open(&item.path) {
+                let full = dyn_img.to_rgba8();
+                let preview = dyn_img.thumbnail(1400, 1400).to_rgba8();
+                let (pw, ph) = preview.dimensions();
+                let cimg = ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], preview.as_raw());
+                self.orig_tex = Some(ctx.load_texture("orig", cimg.clone(), TextureOptions::LINEAR));
+                self.edit_tex = Some(ctx.load_texture("edit", cimg, TextureOptions::LINEAR));
+                self.hist = compute_histogram(&preview);
+
+                let _ = self.tx.send(WorkerMsg::Load(dyn_img));
+                let _ = self.tx.send(WorkerMsg::Grade(self.grade));
+                self.last_sent = self.grade;
+
+                let (fw, fh) = full.dimensions();
+                self.full_res = Some(full);
+                self.status = format!("{} x {} px", fw, fh);
+            }
+        }
+    }
+
+    fn export_image(&mut self) {
+        let Some(ref full) = self.full_res else { return };
+        let default_name = self
+            .active_idx
+            .and_then(|i| self.filmstrip.get(i))
+            .map(|f| format!("edited_{}", f.name))
+            .unwrap_or_else(|| "export.png".into());
+
+        if let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("png");
+            }
+            let mut graded = apply_grade(full, &self.grade);
+            let (fw, fh) = graded.dimensions();
+            if self.crop != CropRect::default() {
+                let x = (self.crop.min_x * fw as f32).round() as u32;
+                let y = (self.crop.min_y * fh as f32).round() as u32;
+                let cw = ((self.crop.max_x - self.crop.min_x) * fw as f32).max(1.0).round() as u32;
+                let ch = ((self.crop.max_y - self.crop.min_y) * fh as f32).max(1.0).round() as u32;
+                graded = imageops::crop_imm(&graded, x.min(fw - 1), y.min(fh - 1), cw.min(fw - x), ch.min(fh - y)).to_image();
+            }
+            match graded.save(&path) {
+                Ok(()) => self.status = format!("Exported {}", path.display()),
+                Err(e) => self.status = format!("Export error: {e}"),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lr_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    val: &mut f32,
+    min: f32,
+    max: f32,
+    default: f32,
+    fmt: impl Fn(f32) -> String,
+    undo_history: &mut Vec<(Grade, CropRect)>,
+    grade: Grade,
+    crop: CropRect,
+    grad: Option<(Color32, Color32)>,
+) -> bool {
+    let mut changed = false;
+    let row_h = ui.spacing().interact_size.y;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() || resp.dragged(), 0.09);
+    let p = ui.painter();
+
+    let wdt = rect.width();
+    let track_l = rect.left() + wdt * 0.30;
+    let track_r = rect.left() + wdt * 0.82;
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.drag_started() {
+        undo_history.push((grade, crop));
+    }
+    if resp.double_clicked() {
+        undo_history.push((grade, crop));
+        *val = default;
+        changed = true;
+    } else if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if track_r > track_l {
+                let nt = ((pos.x - track_l) / (track_r - track_l)).clamp(0.0, 1.0);
+                *val = min + nt * (max - min);
+                changed = true;
+            }
+        }
+    }
+
+    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, sans(11.0), white(170));
+
+    let cy = rect.center().y;
+    if track_r > track_l {
+        let t = ((*val - min) / (max - min)).clamp(0.0, 1.0);
+        let zt = ((default - min) / (max - min)).clamp(0.0, 1.0);
+        let time = if resp.dragged() { 0.0 } else { 0.16 };
+        let t = ui.ctx().animate_value_with_time(egui::Id::new(("knob", label)), t, time);
+        let x_val = track_l + t * (track_r - track_l);
+        let x_zero = track_l + zt * (track_r - track_l);
+
+        if let Some((c0, c1)) = grad {
+            grad_bar(p, Rect::from_min_max(pos2(track_l, cy - 1.4), pos2(track_r, cy + 1.4)), c0, c1);
+        } else {
+            p.rect_filled(Rect::from_min_max(pos2(track_l, cy - 0.6), pos2(track_r, cy + 0.6)), 0.6_f32, white(48));
+            p.rect_filled(
+                Rect::from_min_max(pos2(x_zero.min(x_val), cy - 0.8), pos2(x_zero.max(x_val), cy + 0.8)),
+                0.8_f32,
+                white(140),
+            );
+        }
+        let r_thumb = 4.6 + hover_t * 1.0;
+        p.circle(pos2(x_val, cy), r_thumb, rgba(84, 88, 94, 255), Stroke::new(1.2_f32, soft(212, 208, 206, 255)));
+    }
+
+    let val_col = if (*val - default).abs() > 0.005 { white(235) } else { white(155) };
+    p.text(pos2(rect.right(), cy), Align2::RIGHT_CENTER, fmt(*val), sans(10.5), val_col);
+    changed
+}
+
+impl eframe::App for EditorApp {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            self.load_images(dropped, ctx);
+        }
+
+        if let Ok(graded) = self.rx.try_recv() {
+            let (w, h) = graded.dimensions();
+            let cimg = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], graded.as_raw());
+            if let Some(ref mut tex) = self.edit_tex {
+                tex.set(cimg, TextureOptions::LINEAR);
+            }
+            self.hist = compute_histogram(&graded);
+        }
+
+        let ease = 1.0 - (-ctx.input(|i| i.stable_dt.min(0.05)) * 14.0).exp();
+        let targets = [&self.hist.0, &self.hist.1, &self.hist.2];
+        let mut moving = false;
+        for (shown, target) in self.hist_shown.iter_mut().zip(targets) {
+            for (v, &t) in shown.iter_mut().zip(target) {
+                let d = t as f32 - *v;
+                if d.abs() > 0.5 {
+                    *v += d * ease;
+                    moving = true;
+                } else {
+                    *v = t as f32;
+                }
+            }
+        }
+        if moving {
+            ctx.request_repaint();
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command && i.modifiers.shift) {
+            self.redo();
+        } else if ctx.input(|i| i.key_pressed(Key::Z) && i.modifiers.command) {
+            self.undo();
+        }
+
+        let panel_frame = egui::Frame::NONE.inner_margin(egui::Margin::ZERO);
+        egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            let area = ui.max_rect();
+            let (w, h) = (area.width(), area.height());
+            let s = (w / 1344.0).clamp(0.78, 1.15);
+            let rc = |x: f32, y: f32, ww: f32, hh: f32| Rect::from_min_size(area.min + vec2(x, y), vec2(ww, hh));
+            let paint = ui.painter().clone();
+            let hit = |ui: &mut egui::Ui, id: &str, rect: Rect| ui.interact(rect, egui::Id::new(id), Sense::click());
+
+            // glass tint used by every floating surface (lets the real acrylic show through)
+            let glass_panel = rgba(34, 38, 42, 225);
+            let glass_bar = rgba(34, 38, 42, 235);
+
+            // ---- 1. Acrylic window shell -------------------------------------------
+            let rad = 8.0;
+            paint.rect_filled(area, rad, rgba(26, 30, 34, if self.glass { 30 } else { 232 }));
+            // soft sheen fading down from the top edge
+            grad_v(&paint, Rect::from_min_max(area.min + vec2(1.0, rad), pos2(area.right() - 1.0, area.top() + 300.0)), white(22), white(3));
+            paint.rect_stroke(area, rad, Stroke::new(1.0_f32, white(55)), StrokeKind::Inside);
+            paint.line_segment([area.min + vec2(rad, 1.5), pos2(area.right() - rad, area.top() + 1.5)], Stroke::new(1.0_f32, white(36)));
+
+            let win_drag = ui.interact(rc(0.0, 0.0, w, 76.0), egui::Id::new("win_drag"), Sense::click_and_drag());
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            // hand the drag to the OS on the press itself, without waiting for the pointer to travel
+            if win_drag.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                let now = ctx.input(|i| i.time);
+                let id = egui::Id::new("title_press");
+                let last: Option<f64> = ctx.data(|d| d.get_temp(id));
+                if last.is_some_and(|t| now - t < 0.35) {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                    ctx.data_mut(|d| d.remove::<f64>(id));
+                } else {
+                    ctx.data_mut(|d| d.insert_temp(id, now));
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            }
+
+            // macOS traffic lights, glyphs appear when the group is hovered
+            let group = rc(w - 78.0, 6.0, 68.0, 24.0);
+            let gt = hv(ctx, "lights", ui.rect_contains_pointer(group));
+            // left to right: minimise, maximise, close
+            let cols = [rgba(255, 95, 87, 255), rgba(254, 188, 46, 255), rgba(40, 200, 64, 255)];
+            let ppp = ctx.pixels_per_point();
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            for (i, col) in cols.into_iter().enumerate() {
+                let slot = [2.0, 0.0, 1.0][i];
+                let c = area.min + vec2(w - 62.0 + 20.0 * slot, 18.0);
+                let c = pos2(snap(c.x), snap(c.y)); // whole physical pixels keep edges sharp
+                let resp = hit(ui, ["close", "min", "max"][i], Rect::from_center_size(c, vec2(18.0, 20.0)));
+                paint.circle(c, snap(6.0), col, Stroke::new(1.0 / ppp, rgba(0, 0, 0, 90)));
+                let st = Stroke::new(snap(1.4), rgba(60, 20, 10, (190.0 * gt) as u8));
+                let line = |x: f32, y: f32, x2: f32, y2: f32| {
+                    paint.line_segment([c + vec2(x, y), c + vec2(x2, y2)], st);
+                };
+                match i {
+                    0 => {
+                        line(-2.5, -2.5, 2.5, 2.5);
+                        line(-2.5, 2.5, 2.5, -2.5);
+                    }
+                    1 => line(-3.0, 0.0, 3.0, 0.0),
+                    _ => {
+                        line(-3.0, 0.0, 3.0, 0.0);
+                        line(0.0, -3.0, 0.0, 3.0);
+                    }
+                }
+                if resp.clicked() {
+                    ctx.send_viewport_cmd(match i {
+                        0 => ViewportCommand::Close,
+                        1 => ViewportCommand::Minimized(true),
+                        _ => ViewportCommand::Maximized(!maximized),
+                    });
+                }
+            }
+            let logo = self.logo.get_or_insert_with(|| {
+                let img = ColorImage::from_rgba_unmultiplied([64, 64], icon_rgba(64).as_raw());
+                ctx.load_texture("logo", img, TextureOptions::LINEAR)
+            });
+            egui::Image::new((logo.id(), vec2(32.0, 32.0))).paint_at(ui, rc(14.0, 14.0, 32.0, 32.0));
+
+            // ---- 2. Layout --------------------------------------------------------------
+            let panel_w = (235.0 * s).clamp(210.0, 270.0);
+            let panel_rect = Rect::from_min_size(
+                pos2(area.right() - 29.0 * s - panel_w, area.top() + 40.0),
+                vec2(panel_w, h - 68.0),
+            );
+            let stage_left = area.left() + 70.0 * s;
+            let stage_right = panel_rect.left() - 72.0 * s;
+            let stage_w = (stage_right - stage_left).max(260.0);
+
+            // ---- 3. Inspector glass -------------------------------------------------------
+            let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: rgba(0, 0, 0, 70) };
+            paint.add(shadow.as_shape(panel_rect, 12.0));
+            paint.rect_filled(panel_rect, 12.0, glass_panel);
+
+            // ---- 4. Top bar (three clusters with real breathing room) --------------------
+            let bar_min_x = area.left() + 60.0;
+            let bar_w = 640.0_f32.min(stage_right - bar_min_x);
+            let bar_rect = Rect::from_min_size(
+                pos2((stage_left + (stage_w - bar_w) * 0.5).max(bar_min_x), area.top() + 28.0),
+                vec2(bar_w, 42.0),
+            );
+            paint.add(shadow.as_shape(bar_rect, 12.0));
+            paint.rect_filled(bar_rect, 12.0, glass_bar);
+            let cy = bar_rect.center().y;
+            let pad = 14.0;
+
+            // left cluster: folder + name / info
+            let folder_r = Rect::from_center_size(pos2(bar_rect.left() + pad + 15.0, cy), vec2(32.0, 32.0));
+            let folder_hit = hit(ui, "open_btn", folder_r);
+            let ft = hv(ctx, "folder", folder_hit.hovered());
+            if folder_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(folder_r, 8.0, white(lerp_a(0, 26, ft)));
+            folder_icon(&paint, folder_r.center(), white(lerp_a(205, 250, ft)));
+            if folder_hit.clicked() {
+                self.pick_and_load(ctx);
+            }
+
+            let text_x = folder_r.right() + 10.0;
+            let text_w = 140.0;
+            let fname_full = self
+                .active_idx
+                .and_then(|i| self.filmstrip.get(i))
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "No photo".into());
+            let max_chars = (text_w / 6.4) as usize;
+            let fname = if fname_full.chars().count() > max_chars {
+                format!("{}..", fname_full.chars().take(max_chars - 2).collect::<String>())
+            } else {
+                fname_full
+            };
+            let meta = self
+                .full_res
+                .as_ref()
+                .map(|im| format!("{} x {} px", im.width(), im.height()))
+                .unwrap_or_else(|| "Open or drop a photo".into());
+            paint.text(pos2(text_x, cy - 8.0), Align2::LEFT_CENTER, fname, semibold(12.0), white(245));
+            paint.text(pos2(text_x, cy + 8.5), Align2::LEFT_CENTER, meta, sans(10.0), white(125));
+            let left_end = text_x + text_w;
+
+            // right cluster: undo, redo, share, export (built from the right edge)
+            let exp_r = Rect::from_center_size(pos2(bar_rect.right() - pad - 32.0, cy), vec2(64.0, 30.0));
+            let share_r = Rect::from_center_size(pos2(exp_r.left() - 8.0 - 38.0, cy), vec2(76.0, 30.0));
+            let redo_r = Rect::from_center_size(pos2(share_r.left() - 10.0 - 15.0, cy), vec2(30.0, 30.0));
+            let undo_r = Rect::from_center_size(pos2(redo_r.left() - 2.0 - 15.0, cy), vec2(30.0, 30.0));
+
+            // middle cluster: crop, before/after, zoom (centred in the free space)
+            let mid_w = 30.0 + 14.0 + 108.0 + 14.0 + 44.0;
+            let mid_left = left_end + ((undo_r.left() - left_end) - mid_w) * 0.5;
+            let crop_r = Rect::from_min_size(pos2(mid_left, cy - 15.0), vec2(30.0, 30.0));
+            let ba_r = Rect::from_min_size(pos2(crop_r.right() + 14.0, cy - 15.0), vec2(108.0, 26.0)) .translate(vec2(0.0, 2.0));
+            let zoom_c = pos2(ba_r.right() + 14.0 + 22.0, cy);
+
+            // crop
+            let crop_hit = hit(ui, "crop_btn", crop_r);
+            let ct = hv(ctx, "crop", crop_hit.hovered());
+            if crop_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(
+                crop_r,
+                8.0,
+                if self.crop_mode { rgba(82, 168, 255, 80) } else { white(lerp_a(14, 30, ct)) },
+            );
+            if self.crop_mode {
+                paint.rect_stroke(crop_r, 8.0, Stroke::new(1.2_f32, ACCENT), StrokeKind::Inside);
+            }
+            {
+                let c = crop_r.center();
+                let st = Stroke::new(1.5_f32, white(235));
+                let line = |x: f32, y: f32, x2: f32, y2: f32| {
+                    paint.line_segment([c + vec2(x, y), c + vec2(x2, y2)], st);
+                };
+                line(-4.0, -8.0, -4.0, 4.0);
+                line(-4.0, 4.0, 8.0, 4.0);
+                line(-8.0, -4.0, 4.0, -4.0);
+                line(4.0, -4.0, 4.0, 8.0);
+            }
+            let crop_hit = crop_hit.on_hover_text("Crop");
+            if crop_hit.clicked() {
+                self.crop_mode = !self.crop_mode;
+            }
+
+            // before / after
+            paint.rect_filled(ba_r, 7.0, soft(255, 255, 255, 16));
+            let before_half = Rect::from_min_max(ba_r.min, pos2(ba_r.center().x, ba_r.max.y));
+            let after_half = Rect::from_min_max(pos2(ba_r.center().x, ba_r.min.y), ba_r.max);
+            let b_hit = hit(ui, "before_btn", before_half);
+            let a_hit = hit(ui, "after_btn", after_half);
+            if b_hit.hovered() || a_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            let sel_half = if self.before_mode { before_half } else { after_half };
+            let bt = ctx.animate_bool_with_time_and_easing(egui::Id::new("ba_pill"), self.before_mode, 0.12, egui::emath::easing::quadratic_in_out);
+            let sel_x = (1.0 - bt) * (after_half.left() - ba_r.left());
+            let pill = Rect::from_min_size(pos2(ba_r.left() + sel_x, ba_r.top()), sel_half.size());
+            paint.rect_filled(pill.shrink(2.0), 5.0, soft(255, 255, 255, 52));
+            paint.text(before_half.center(), Align2::CENTER_CENTER, "Before", semibold(11.0), mix(Color32::from_gray(165), Color32::WHITE, bt));
+            paint.text(after_half.center(), Align2::CENTER_CENTER, "After", semibold(11.0), mix(Color32::WHITE, Color32::from_gray(165), bt));
+            if b_hit.clicked() { self.before_mode = true; }
+            if a_hit.clicked() { self.before_mode = false; }
+
+            paint.text(zoom_c, Align2::CENTER_CENTER, format!("{}%", self.view_pct.round() as i32), sans(11.0), white(175));
+
+            // undo / redo
+            let u_hit = hit(ui, "undo_btn", undo_r);
+            let r_hit = hit(ui, "redo_btn", redo_r);
+            let ut = hv(ctx, "undo", u_hit.hovered());
+            let rt = hv(ctx, "redo", r_hit.hovered());
+            if u_hit.hovered() || r_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(undo_r, 8.0, white(lerp_a(0, 24, ut)));
+            paint.rect_filled(redo_r, 8.0, white(lerp_a(0, 24, rt)));
+            curl_arrow(&paint, undo_r.center(), false, if self.history.is_empty() { white(80) } else { white(230) });
+            curl_arrow(&paint, redo_r.center(), true, if self.redo_stack.is_empty() { white(80) } else { white(230) });
+            if u_hit.clicked() { self.undo(); }
+            if r_hit.clicked() { self.redo(); }
+
+            // share (copies the photo's path for now)
+            let sh_hit = hit(ui, "share_btn", share_r);
+            let st_ = hv(ctx, "share", sh_hit.hovered());
+            if sh_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(share_r, 8.0, white(lerp_a(0, 24, st_)));
+            share_icon(&paint, pos2(share_r.left() + 17.0, cy), white(215));
+            paint.text(pos2(share_r.left() + 31.0, cy), Align2::LEFT_CENTER, "Share", semibold(11.0), white(235));
+            if sh_hit.clicked() {
+                if let Some(item) = self.active_idx.and_then(|i| self.filmstrip.get(i)) {
+                    ctx.copy_text(item.path.display().to_string());
+                    self.status = "Photo path copied".into();
+                }
+            }
+
+            // export
+            let e_hit = hit(ui, "exp_btn", exp_r);
+            let et = hv(ctx, "export", e_hit.hovered());
+            if e_hit.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            paint.rect_filled(exp_r, 8.0, soft(255, 255, 255, lerp_a(28, 56, et)));
+            paint.text(exp_r.center(), Align2::CENTER_CENTER, "Export", semibold(11.0), white(250));
+            if e_hit.clicked() {
+                self.export_image();
+            }
+
+            // ---- 5. Inspector content ---------------------------------------------------
+            let row_h = (20.0 * s).clamp(18.0, 21.0);
+            let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.shrink2(vec2(14.0 * s, 12.0))));
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(&mut p_ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.spacing_mut().interact_size.y = row_h;
+                    ui.add_space(4.0 * s);
+
+                    // histogram
+                    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0 * s), Sense::hover());
+                    let hp = ui.painter().clone();
+                    for q in 1..4 {
+                        let gx = hr.left() + hr.width() * (q as f32 / 4.0);
+                        hp.line_segment([pos2(gx, hr.top()), pos2(gx, hr.bottom())], Stroke::new(0.5_f32, soft(255, 255, 255, 9)));
+                    }
+                    if self.active_idx.is_some() {
+                        let smooth = |b: &[f32; 64]| -> [f32; 64] {
+                            std::array::from_fn(|i| {
+                                let at = |d: isize| b[(i as isize + d).clamp(0, 63) as usize];
+                                (at(-2) + 4.0 * at(-1) + 6.0 * at(0) + 4.0 * at(1) + at(2)) / 16.0
+                            })
+                        };
+                        let ch = [smooth(&self.hist_shown[0]), smooth(&self.hist_shown[1]), smooth(&self.hist_shown[2])];
+                        // ignore the clipped end bins so one spike can't flatten the whole graph
+                        let max_c = ch.iter().flat_map(|c| c[2..62].iter()).fold(1.0_f32, |m, &v| m.max(v));
+                        let lum: [f32; 64] = std::array::from_fn(|i| ch[0][i].min(ch[1][i]).min(ch[2][i]));
+                        let draw_channel = |bins: &[f32; 64], col: Color32, line: Color32| {
+                            let pts: Vec<Pos2> = bins
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &v)| {
+                                    let x = hr.left() + (i as f32 / 63.0) * hr.width();
+                                    let y = hr.bottom() - (v / max_c).min(1.0).powf(0.7) * (hr.height() - 4.0);
+                                    pos2(x, y)
+                                })
+                                .collect();
+                            fill_under(&hp, &pts, hr.bottom(), col);
+                            hp.add(Shape::line(pts, Stroke::new(0.9_f32, line)));
+                        };
+                        draw_channel(&ch[2], soft(92, 142, 210, 96), soft(132, 176, 236, 170));
+                        draw_channel(&ch[1], soft(108, 168, 128, 66), soft(138, 196, 156, 150));
+                        draw_channel(&ch[0], soft(196, 118, 100, 66), soft(218, 138, 118, 150));
+                        draw_channel(&lum, soft(168, 164, 166, 58), soft(196, 192, 194, 80));
+                    }
+
+                    let sec_hdr = |ui: &mut egui::Ui, title: &str, open: &mut bool| {
+                        let (sr, s_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0 * s), Sense::click());
+                        if s_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+                        if s_resp.clicked() { *open = !*open; }
+                        let p = ui.painter();
+                        let c = pos2(sr.left() + 4.0, sr.center().y);
+                        let col = white(220);
+                        let tri = if *open {
+                            vec![pos2(c.x - 4.0, c.y - 2.4), pos2(c.x + 4.0, c.y - 2.4), pos2(c.x, c.y + 3.2)]
+                        } else {
+                            vec![pos2(c.x - 2.4, c.y - 4.0), pos2(c.x - 2.4, c.y + 4.0), pos2(c.x + 3.2, c.y)]
+                        };
+                        p.add(Shape::convex_polygon(tri, col, Stroke::NONE));
+                        let up = title.to_uppercase();
+                        let tpos = pos2(sr.left() + 13.0, sr.center().y);
+                        p.text(tpos, Align2::LEFT_CENTER, &up, semibold(10.5), white(215));
+                        if !HAS_SEMI.load(Ordering::Relaxed) {
+                            p.text(tpos + vec2(0.45, 0.0), Align2::LEFT_CENTER, &up, semibold(10.5), white(215));
+                        }
+                    };
+                    let divider = |ui: &mut egui::Ui, before: f32| {
+                        ui.add_space(before);
+                        let (dr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                        if dr.center().y > panel_rect.top() + 6.0 && dr.center().y < panel_rect.bottom() - 6.0 {
+                            paint.rect_filled(
+                                Rect::from_min_max(pos2(panel_rect.left() + 1.0, dr.top()), pos2(panel_rect.right() - 1.0, dr.bottom())),
+                                0.0,
+                                white(14),
+                            );
+                        }
+                        ui.add_space(6.0 * s);
+                    };
+
+                    let snap_g = self.grade;
+                    let snap_c = self.crop;
+
+                    // ---- LIGHT
+                    divider(ui, 14.0 * s);
+                    sec_hdr(ui, "Light", &mut self.open_light);
+                    collapse(ui, "light", self.open_light, |ui| {
+                        lr_slider(ui, "Exposure", &mut self.grade.exposure, -4.0, 4.0, 0.0, f2, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Contrast", &mut self.grade.contrast, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Highlights", &mut self.grade.highlights, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Shadows", &mut self.grade.shadows, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Whites", &mut self.grade.whites, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Blacks", &mut self.grade.blacks, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                    });
+
+                    // ---- COLOR (+ working HSL)
+                    divider(ui, 9.0 * s);
+                    sec_hdr(ui, "Color", &mut self.open_color);
+                    collapse(ui, "color", self.open_color, |ui| {
+                        lr_slider(ui, "Temp", &mut self.grade.temp, -100.0, 100.0, 0.0, fkelvin, &mut self.history, snap_g, snap_c,
+                            Some((rgba(62, 112, 226, 255), rgba(224, 204, 72, 255))));
+                        lr_slider(ui, "Tint", &mut self.grade.tint, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                            Some((rgba(104, 196, 96, 255), rgba(214, 84, 196, 255))));
+                        lr_slider(ui, "Vibrance", &mut self.grade.vibrance, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                            Some((rgba(112, 120, 138, 255), rgba(232, 140, 70, 255))));
+                        lr_slider(ui, "Saturation", &mut self.grade.saturation, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                            Some((rgba(120, 120, 126, 255), rgba(226, 112, 80, 255))));
+
+                        let wfull = ui.available_width();
+                        let (hr2, hresp) = ui.allocate_exact_size(vec2(wfull, row_h + 2.0), Sense::click());
+                        let k2 = wfull / 209.0;
+                        ui.painter().text(pos2(hr2.left(), hr2.center().y), Align2::LEFT_CENTER, "HSL", sans(11.0), white(225));
+                        for (idx, &col) in HSL_COLORS.iter().enumerate() {
+                            let c = pos2(hr2.left() + (62.0 + 20.1 * idx as f32) * k2, hr2.center().y);
+                            if hresp.clicked() {
+                                if let Some(pp) = hresp.interact_pointer_pos() {
+                                    if (pp - c).length() < 10.0 {
+                                        self.selected_hsl = idx;
+                                    }
+                                }
+                            }
+                            let adjusted = self.grade.hsl[idx].iter().any(|v| v.abs() > 0.01);
+                            ui.painter().circle_filled(c, 6.0, mix(col, Color32::from_gray(150), 0.18));
+                            if self.selected_hsl == idx {
+                                ui.painter().circle_stroke(c, 8.0, Stroke::new(1.5_f32, Color32::WHITE));
+                            } else if adjusted {
+                                ui.painter().circle_stroke(c, 7.6, Stroke::new(1.0_f32, white(110)));
+                            }
+                        }
+                        if self.selected_hsl < 8 {
+                            let sel = self.selected_hsl;
+                            let col = HSL_COLORS[sel];
+                            ui.add_space(2.0);
+                            lr_slider(ui, "Hue", &mut self.grade.hsl[sel][0], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                                Some((mix(col, Color32::from_rgb(60, 60, 200), 0.45), mix(col, Color32::from_rgb(230, 200, 60), 0.45))));
+                            lr_slider(ui, "Sat", &mut self.grade.hsl[sel][1], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                                Some((rgba(120, 120, 126, 255), col)));
+                            lr_slider(ui, "Lum", &mut self.grade.hsl[sel][2], -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c,
+                                Some((mix(col, Color32::BLACK, 0.7), mix(col, Color32::WHITE, 0.7))));
+                        }
+                    });
+
+                    // ---- COLOR GRADING WHEELS (drag to tint, double-click to clear)
+                    divider(ui, 9.0 * s);
+                    sec_hdr(ui, "Color Grading", &mut self.open_wheels);
+                    collapse(ui, "wheels", self.open_wheels, |ui| {
+                        let wfull = ui.available_width();
+                        let (top, _) = ui.allocate_exact_size(vec2(wfull, 20.0), Sense::hover());
+                        let reset_r = Rect::from_min_max(pos2(top.right() - 52.0, top.top()), top.max);
+                        let reset = ui.interact(reset_r, egui::Id::new("wheel_reset"), Sense::click());
+                        let col = white(if reset.hovered() { 240 } else { 140 });
+                        curl_arrow(ui.painter(), pos2(reset_r.left() + 8.0, reset_r.center().y), false, col);
+                        ui.painter().text(pos2(top.right(), reset_r.center().y), Align2::RIGHT_CENTER, "Reset", sans(11.0), col);
+                        if reset.clicked() && self.grade.wheels != [[0.0; 2]; 3] {
+                            self.history.push((self.grade, self.crop));
+                            self.grade.wheels = [[0.0; 2]; 3];
+                        }
+
+                        let col_w = wfull / 3.0;
+                        let r = (col_w * 0.5 - 4.0).min(36.0);
+                        let (row, _) = ui.allocate_exact_size(vec2(wfull, r * 2.0 + 44.0), Sense::hover());
+                        for (i, name) in ["Shadows", "Tint", "Highlights"].into_iter().enumerate() {
+                            let c = pos2(row.left() + col_w * (i as f32 + 0.5), row.top() + r + 5.0);
+                            let area = Rect::from_center_size(c, vec2(r * 2.0 + 6.0, r * 2.0 + 6.0));
+                            let resp = ui.interact(area, egui::Id::new(("wheel", i)), Sense::click_and_drag());
+                            if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::Crosshair); }
+                            if resp.drag_started() || resp.clicked() {
+                                self.history.push((self.grade, self.crop));
+                            }
+                            if resp.double_clicked() {
+                                self.grade.wheels[i] = [0.0; 2];
+                            } else if resp.dragged() || resp.clicked() {
+                                if let Some(pp) = resp.interact_pointer_pos() {
+                                    let d = pp - c;
+                                    let hue = d.x.atan2(-d.y).to_degrees().rem_euclid(360.0);
+                                    self.grade.wheels[i] = [hue, (d.length() / r * 100.0).min(100.0)];
+                                }
+                            }
+                            let [hue, amt] = self.grade.wheels[i];
+                            let p = ui.painter();
+                            color_wheel(p, c, r, hue, amt);
+                            p.text(pos2(c.x, c.y + r + 13.0), Align2::CENTER_CENTER, name, semibold(11.0), white(235));
+                            p.text(pos2(c.x, c.y + r + 28.0), Align2::CENTER_CENTER, format!("{hue:.0}\u{00B0} \u{00B7} {amt:.0}"), sans(10.0), white(125));
+                        }
+                    });
+
+                    // ---- TONE CURVE (click to add a point, drag to move, double-click a point to remove it)
+                    divider(ui, 9.0 * s);
+                    sec_hdr(ui, "Tone Curve", &mut self.open_curve);
+                    collapse(ui, "curve", self.open_curve, |ui| {
+                        ui.add_space(6.0 * s);
+                        let wfull = ui.available_width();
+                        let side = wfull * 0.632;
+                        let (row_r, c_resp) = ui.allocate_exact_size(vec2(wfull, side), Sense::click_and_drag());
+                        let cr = Rect::from_center_size(row_r.center(), vec2(side, side));
+                        let cp = ui.painter().clone();
+
+                        cp.rect_filled(cr, 3.0, rgba(0, 0, 0, 56));
+                        if self.active_idx.is_some() {
+                            let mut sil = Vec::with_capacity(64);
+                            for i in 0..64 {
+                                let v = (self.hist_shown[0][i] + self.hist_shown[1][i] + self.hist_shown[2][i]) / 3.0;
+                                let x = cr.left() + (i as f32 / 63.0) * cr.width();
+                                let max_c = self.hist_shown.iter().flatten().fold(1.0_f32, |m, &v| m.max(v));
+                                let y = cr.bottom() - (v / max_c).sqrt() * cr.height() * 0.8;
+                                sil.push(pos2(x, y));
+                            }
+                            fill_under(&cp, &sil, cr.bottom(), white(16));
+                        }
+                        for q in 1..4 {
+                            let f = q as f32 / 4.0;
+                            let gx = cr.left() + cr.width() * f;
+                            let gy = cr.top() + cr.height() * f;
+                            cp.line_segment([pos2(gx, cr.top()), pos2(gx, cr.bottom())], Stroke::new(0.6_f32, white(22)));
+                            cp.line_segment([pos2(cr.left(), gy), pos2(cr.right(), gy)], Stroke::new(0.6_f32, white(22)));
+                        }
+                        cp.line_segment([pos2(cr.left(), cr.bottom()), pos2(cr.right(), cr.top())], Stroke::new(0.8_f32, white(34)));
+                        cp.rect_stroke(cr, 3.0, Stroke::new(0.8_f32, white(34)), StrokeKind::Inside);
+
+                        let to_scr = |p: (f32, f32)| pos2(cr.left() + p.0 * cr.width(), cr.bottom() - p.1 * cr.height());
+                        let nearest = |pp: Pos2, c: &Curve| -> Option<usize> {
+                            let mut best = None;
+                            let mut bd = 12.0;
+                            for (i, &pt) in c.pts.iter().enumerate().take(c.n) {
+                                let d = (to_scr(pt) - pp).length();
+                                if d < bd { bd = d; best = Some(i); }
+                            }
+                            best
+                        };
+                        let pos = c_resp.interact_pointer_pos();
+                        if c_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::Crosshair); }
+
+                        if c_resp.double_clicked() {
+                            if let Some(pp) = pos {
+                                if let Some(i) = nearest(pp, &self.grade.curve) {
+                                    if i > 0 && i + 1 < self.grade.curve.n {
+                                        self.history.push((self.grade, self.crop));
+                                        self.grade.curve.remove(i);
+                                        self.curve_sel = usize::MAX;
+                                    }
+                                }
+                            }
+                        } else {
+                            if c_resp.drag_started() || c_resp.clicked() {
+                                if let Some(pp) = pos {
+                                    match nearest(pp, &self.grade.curve) {
+                                        Some(i) => {
+                                            self.curve_sel = i;
+                                            if c_resp.drag_started() {
+                                                self.history.push((self.grade, self.crop));
+                                            }
+                                        }
+                                        None => {
+                                            if self.grade.curve.n < MAX_PTS {
+                                                self.history.push((self.grade, self.crop));
+                                                let nx = ((pp.x - cr.left()) / cr.width().max(1.0)).clamp(0.03, 0.97);
+                                                let ny = (1.0 - (pp.y - cr.top()) / cr.height().max(1.0)).clamp(0.0, 1.0);
+                                                self.curve_sel = self.grade.curve.insert(nx, ny);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if c_resp.dragged() {
+                                if let Some(pp) = pos {
+                                    if self.curve_sel < self.grade.curve.n {
+                                        let nx = (pp.x - cr.left()) / cr.width().max(1.0);
+                                        let ny = 1.0 - (pp.y - cr.top()) / cr.height().max(1.0);
+                                        let sel = self.curve_sel;
+                                        self.grade.curve.move_pt(sel, nx, ny);
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut curve_pts = Vec::with_capacity(65);
+                        for i in 0..=64 {
+                            let xn = i as f32 / 64.0;
+                            let yn = curve_eval(&self.grade.curve, xn).clamp(0.0, 1.0);
+                            curve_pts.push(pos2(cr.left() + xn * cr.width(), cr.bottom() - yn * cr.height()));
+                        }
+                        cp.add(Shape::line(curve_pts, Stroke::new(1.2_f32, white(170))));
+                        for i in 0..self.grade.curve.n {
+                            let c = to_scr(self.grade.curve.pts[i]);
+                            let fill = if self.curve_sel == i { rgba(244, 244, 246, 255) } else { rgba(46, 48, 52, 245) };
+                            cp.circle(c, 4.2, fill, Stroke::new(1.2_f32, soft(212, 208, 206, 255)));
+                        }
+                    });
+
+                    // ---- DETAIL
+                    divider(ui, 15.0 * s);
+                    sec_hdr(ui, "Detail", &mut self.open_detail);
+                    collapse(ui, "detail", self.open_detail, |ui| {
+                        lr_slider(ui, "Texture", &mut self.grade.texture, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Clarity", &mut self.grade.clarity, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Dehaze", &mut self.grade.dehaze, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                        lr_slider(ui, "Vignette", &mut self.grade.vignette, -100.0, 100.0, 0.0, f0, &mut self.history, snap_g, snap_c, None);
+                    });
+                    ui.add_space(10.0);
+                });
+
+            // ---- 6. Photo stage -----------------------------------------------------------
+            let stage_rect = Rect::from_min_max(
+                pos2(stage_left, bar_rect.bottom() + 26.0),
+                pos2(stage_right, area.bottom() - 76.0),
+            );
+
+            let mut st_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+            st_ui.set_clip_rect(stage_rect.expand(2.0).intersect(st_ui.clip_rect()));
+            let sp = st_ui.painter().clone();
+
+            let full_w = self.full_res.as_ref().map(|f| f.width() as f32).unwrap_or(1.0);
+            let tex_opt = if self.before_mode { self.orig_tex.as_ref() } else { self.edit_tex.as_ref() };
+            if let Some(tex) = tex_opt {
+                let sz = tex.size_vec2();
+                let fit = (stage_rect.width() / sz.x.max(1.0)).min(stage_rect.height() / sz.y.max(1.0));
+                let disp = sz * fit * self.zoom.clamp(0.25, 3.0);
+                let img_r = Rect::from_center_size(stage_rect.center(), disp);
+                self.view_pct = disp.x / full_w.max(1.0) * 100.0;
+
+                let stage_hover = ui.interact(stage_rect, egui::Id::new("stage_hover"), Sense::hover());
+                if stage_hover.hovered() {
+                    let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y != 0.0 {
+                        self.zoom = (self.zoom * (1.0 + scroll_y * 0.0015)).clamp(0.25, 3.0);
+                    }
+                }
+
+                for q in 1..=4 {
+                    sp.rect_filled(img_r.expand(q as f32 * 3.0), 12.0 + q as f32 * 3.0, rgba(0, 0, 0, 7));
+                }
+                egui::Image::new((tex.id(), disp))
+                    .corner_radius(12.0)
+                    .paint_at(&st_ui, img_r);
+
+                if self.crop_mode {
+                    let c_min = pos2(
+                        img_r.left() + self.crop.min_x * img_r.width(),
+                        img_r.top() + self.crop.min_y * img_r.height(),
+                    );
+                    let c_max = pos2(
+                        img_r.left() + self.crop.max_x * img_r.width(),
+                        img_r.top() + self.crop.max_y * img_r.height(),
+                    );
+                    let crop_box = Rect::from_min_max(c_min, c_max);
+
+                    sp.rect_filled(img_r, 12.0, rgba(0, 0, 0, 120));
+                    sp.image(
+                        tex.id(),
+                        crop_box,
+                        Rect::from_min_max(pos2(self.crop.min_x, self.crop.min_y), pos2(self.crop.max_x, self.crop.max_y)),
+                        Color32::WHITE,
+                    );
+                    sp.rect_stroke(crop_box, 0.0, Stroke::new(1.5_f32, Color32::WHITE), StrokeKind::Inside);
+
+                    for q in 1..3 {
+                        let f = q as f32 / 3.0;
+                        let vx = crop_box.left() + crop_box.width() * f;
+                        let hy_line = crop_box.top() + crop_box.height() * f;
+                        sp.line_segment([pos2(vx, crop_box.top()), pos2(vx, crop_box.bottom())], Stroke::new(0.7_f32, white(90)));
+                        sp.line_segment([pos2(crop_box.left(), hy_line), pos2(crop_box.right(), hy_line)], Stroke::new(0.7_f32, white(90)));
+                    }
+
+                    let handle_r = Rect::from_center_size(crop_box.max, vec2(18.0, 18.0));
+                    let h_resp = ui.interact(handle_r, egui::Id::new("crop_se"), Sense::drag());
+                    if h_resp.hovered() || h_resp.dragged() {
+                        ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+                    }
+                    if h_resp.drag_started() {
+                        self.history.push((self.grade, self.crop));
+                    }
+                    if h_resp.dragged() {
+                        if let Some(pos) = h_resp.interact_pointer_pos() {
+                            self.crop.max_x = ((pos.x - img_r.left()) / img_r.width().max(1.0)).clamp(self.crop.min_x + 0.1, 1.0);
+                            self.crop.max_y = ((pos.y - img_r.top()) / img_r.height().max(1.0)).clamp(self.crop.min_y + 0.1, 1.0);
+                        }
+                    }
+                }
+            } else {
+                self.view_pct = 100.0;
+            }
+
+            // ---- 7. Auto-hiding filmstrip with + import button ------------------------------
+            let n = self.filmstrip.len();
+            let strip_h = 70.0;
+            let cell = vec2(78.0, 44.0); // 16:9
+            let cell_pitch = cell.x + 10.0;
+            let content_w = (n + 1) as f32 * cell_pitch - 10.0;
+            let strip_w = (stage_w * 0.647).clamp(340.0, 760.0).min(stage_w);
+            let strip_final = Rect::from_min_size(
+                pos2(stage_left + (stage_w - strip_w) * 0.5, area.bottom() - 29.0 - strip_h),
+                vec2(strip_w, strip_h),
+            );
+
+            let pointer = ctx.input(|i| i.pointer.hover_pos());
+            let zone = Rect::from_min_max(pos2(stage_left, area.bottom() - 125.0), pos2(stage_right, area.bottom()));
+            let in_zone = pointer.is_some_and(|p| zone.contains(p));
+            if !in_zone {
+                self.strip_suppressed = false;
+            }
+            let want = n == 0 || (in_zone && !self.strip_suppressed);
+            let t_raw = ctx.animate_bool_with_time(egui::Id::new("strip_vis"), want, 0.22);
+            let t = t_raw * t_raw * (3.0 - 2.0 * t_raw);
+
+            if n > 0 && t < 0.98 {
+                let a = (1.0 - t).clamp(0.0, 1.0);
+                paint.rect_filled(
+                    Rect::from_center_size(pos2(stage_left + stage_w * 0.5, area.bottom() - 14.0), vec2(48.0, 4.0)),
+                    2.0,
+                    white(110).gamma_multiply(a),
+                );
+            }
+
+            if t > 0.01 {
+                let slide = (1.0 - t) * (strip_h + 45.0);
+                let sr = strip_final.translate(vec2(0.0, slide));
+                let interactive = t > 0.7;
+
+                paint.rect_filled(sr, 14.0, glass_bar.gamma_multiply(t));
+
+                let inner = sr.shrink2(vec2(12.0, 0.0));
+                let max_scroll = (content_w - inner.width()).max(0.0);
+                if interactive && pointer.is_some_and(|p| sr.contains(p)) {
+                    let d = ctx.input(|i| i.smooth_scroll_delta);
+                    self.strip_scroll -= d.x + d.y;
+                }
+                self.strip_scroll = self.strip_scroll.clamp(0.0, max_scroll);
+
+                let mut st = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                st.set_clip_rect(inner.intersect(st.clip_rect()));
+                let tp = st.painter().clone();
+
+                // centred while it fits, scrolls once it doesn't
+                let pad = ((inner.width() - content_w) * 0.5).max(0.0);
+                let pad = ctx.animate_value_with_time(egui::Id::new("strip_pad"), pad, 0.22);
+                let x0 = inner.left() + pad - self.strip_scroll;
+                let top = sr.center().y - cell.y * 0.5;
+                let now = ctx.input(|i| i.time);
+
+                let mut clicked: Option<usize> = None;
+                for i in 0..n {
+                    let base = Rect::from_min_size(pos2(x0 + i as f32 * cell_pitch, top), cell);
+                    if base.right() < inner.left() || base.left() > inner.right() {
+                        continue;
+                    }
+                    let is_sel = self.active_idx == Some(i);
+                    let mut hovered = false;
+                    if interactive {
+                        let r = ui.interact(base.intersect(inner), egui::Id::new(("film", i)), Sense::click());
+                        hovered = r.hovered();
+                        if hovered { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                        if r.clicked() { clicked = Some(i); }
+                    }
+                    let born = ((now - self.filmstrip[i].born) / 0.3).clamp(0.0, 1.0) as f32;
+                    if born < 1.0 { ctx.request_repaint(); }
+                    let lift = ctx.animate_bool_with_time(egui::Id::new(("lift", i)), is_sel || hovered, 0.14);
+                    let grow = 0.85 + 0.15 * born + 0.05 * lift;
+                    let draw_r = Rect::from_center_size(base.center(), cell * grow);
+                    let thumb = &self.filmstrip[i].thumb;
+                    // cover-crop so photos are never stretched
+                    let sz = thumb.size_vec2();
+                    let k = (sz.x / sz.y) / (cell.x / cell.y);
+                    let uv = vec2((1.0 / k).min(1.0), k.min(1.0));
+                    egui::Image::new((thumb.id(), draw_r.size()))
+                        .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
+                        .corner_radius(6.0)
+                        .tint(Color32::WHITE.gamma_multiply((0.78 + 0.22 * lift) * born * t))
+                        .paint_at(&st, draw_r);
+                    if is_sel {
+                        tp.rect_stroke(draw_r.expand(1.0), 7.0, Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(t)), StrokeKind::Outside);
+                    }
+                }
+
+                // 16:9 import tile: centred when empty, after the last photo otherwise
+                let plus_r = Rect::from_min_size(pos2(x0 + n as f32 * cell_pitch, top), cell);
+                let mut plus_clicked = false;
+                let mut pt = 0.0;
+                if interactive && plus_r.intersects(inner) {
+                    let ph = ui.interact(plus_r.intersect(inner), egui::Id::new("strip_plus"), Sense::click());
+                    pt = hv(ctx, "strip_plus", ph.hovered());
+                    if ph.hovered() { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+                    plus_clicked = ph.clicked();
+                }
+                let pr = plus_r.expand(pt * 1.5);
+                tp.rect_filled(pr, 7.0, white(lerp_a(20, 44, pt)).gamma_multiply(t));
+                tp.rect_stroke(pr, 7.0, Stroke::new(1.0_f32, white(lerp_a(50, 110, pt)).gamma_multiply(t)), StrokeKind::Inside);
+                let c = pr.center();
+                let pl = Stroke::new(1.8_f32, white(240).gamma_multiply(t));
+                tp.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], pl);
+                tp.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], pl);
+
+                if let Some(i) = clicked {
+                    self.select_film(i, ctx);
+                }
+                if plus_clicked {
+                    self.pick_and_load(ctx);
+                }
+            }
+
+            // ---- 8. Sync per-photo state + push grade to the worker ---------------------------
+            if let Some(idx) = self.active_idx {
+                if let Some(item) = self.filmstrip.get_mut(idx) {
+                    item.grade = self.grade;
+                    item.crop = self.crop;
+                }
+            }
+            if self.grade != self.last_sent {
+                self.last_sent = self.grade;
+                let _ = self.tx.send(WorkerMsg::Grade(self.grade));
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+// ---- Win32 Acrylic + DWM Hook ----------------------------------------------
 #[cfg(windows)]
 fn acrylic(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
     #[repr(C)]
     struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
     #[repr(C)]
     struct Data { attr: i32, data: *mut core::ffi::c_void, size: usize }
     type SetWca = unsafe extern "system" fn(*mut core::ffi::c_void, *mut Data) -> i32;
+
     unsafe {
-        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        let dark: u32 = 1; // attribute 20 = dark mode
+        let _ = DwmSetWindowAttribute(hwnd, 20, (&dark as *const u32).cast(), 4);
+        let corner_pref: u32 = 2;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&corner_pref as *const u32).cast(), 4);
+
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
         if user32.is_null() { return false; }
-        let Some(f) = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr()) else { return false };
+        let Some(f) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) else { return false };
         let f: SetWca = std::mem::transmute(f);
         let (r, g, b, a) = FROST;
-        let mut acc = Accent { state: 4, flags: 2, color: (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32, anim: 0 };
+        let mut acc = Accent {
+            state: 4,
+            flags: 2,
+            color: (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32,
+            anim: 0,
+        };
         let mut d = Data { attr: 19, data: (&mut acc as *mut Accent).cast(), size: std::mem::size_of::<Accent>() };
         f(hwnd, &mut d) != 0
     }
 }
 
-/// Turns on the OS blur. False means paint an opaque panel instead.
-fn blur(_cc: &eframe::CreationContext) -> bool {
+fn blur(cc: &eframe::CreationContext) -> bool {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-        if let Ok(RawWindowHandle::Win32(h)) = _cc.window_handle().map(|h| h.as_raw()) {
-            let hwnd = h.hwnd.get() as *mut core::ffi::c_void;
-            let (round, dark): (i32, i32) = (2, 1); // 33 = rounded corners (Win 11), 20 = dark mode
-            unsafe {
-                DwmSetWindowAttribute(hwnd as _, 33, (&round as *const i32).cast(), 4);
-                DwmSetWindowAttribute(hwnd as _, 20, (&dark as *const i32).cast(), 4);
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                return acrylic(win32.hwnd.get() as *mut core::ffi::c_void);
             }
-            return acrylic(hwnd);
         }
-        return false;
     }
-    #[cfg(target_os = "macos")]
-    return window_vibrancy::apply_vibrancy(_cc, window_vibrancy::NSVisualEffectMaterial::HudWindow, None, Some(8.)).is_ok();
-    #[allow(unreachable_code)]
+    let _ = cc;
     false
 }
 
-/// Segoe UI (regular / light for the timer / semibold for titles) when it exists.
-fn fonts(ctx: &egui::Context) {
-    let mut fd = egui::FontDefinitions::default();
-    let base = fd.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let dir = std::path::Path::new("C:\\Windows\\Fonts");
-    let mut load = |file: &str, key: &str| -> bool {
-        match std::fs::read(dir.join(file)) {
-            Ok(bytes) => { fd.font_data.insert(key.to_string(), egui::FontData::from_owned(bytes).into()); true }
-            Err(_) => false,
-        }
-    };
-    let (reg, lig, sem) = (load("segoeui.ttf", "segoe"), load("segoeuil.ttf", "segoe-light"), load("seguisb.ttf", "segoe-semibold"));
-    let with = |first: Option<&str>| -> Vec<String> {
-        let mut v: Vec<String> = first.map(|k| vec![k.to_string()]).unwrap_or_default();
-        v.extend(base.iter().cloned());
-        v
-    };
-    fd.families.insert(FontFamily::Proportional, with(if reg { Some("segoe") } else { None }));
-    fd.families.insert(FontFamily::Name("light".into()), with(if lig { Some("segoe-light") } else if reg { Some("segoe") } else { None }));
-    fd.families.insert(FontFamily::Name("semibold".into()), with(if sem { Some("segoe-semibold") } else if reg { Some("segoe") } else { None }));
-    ctx.set_fonts(fd);
-}
-
-fn main() -> eframe::Result {
+fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([760., 240.])
-            .with_min_inner_size([520., 212.])
-            .with_resizable(true)
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1344.0, 756.0])
+            .with_min_inner_size([1120.0, 640.0])
             .with_decorations(false)
-            .with_transparent(true),
+            .with_transparent(true)
+            .with_icon(egui::IconData { rgba: icon_rgba(256).into_raw(), width: 256, height: 256 }),
         ..Default::default()
     };
-    eframe::run_native(APP_NAME, options, Box::new(|cc| {
-        fonts(&cc.egui_ctx);
-        Ok(Box::new(Recorder { glass: blur(cc), mic_name: audio::default_input_name().unwrap_or_default(), ..Default::default() }))
-    }))
+
+    eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(|cc| {
+            setup_fonts(&cc.egui_ctx);
+            let glass = blur(cc);
+            Ok(Box::new(EditorApp::new(glass)))
+        }),
+    )
 }
